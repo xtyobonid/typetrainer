@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>typetrainer</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23323437'/%3E%3Crect x='7' y='3' width='2' height='10' fill='%23e2b714'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header>
+      <div class="logo">type<span>trainer</span></div>
+      <nav><a id="stats-link" title="progress (esc)">progress</a></nav>
+    </header>
+    <main id="test">
+      <div id="card"></div>
+      <div id="status"></div>
+      <div id="mode"></div>
+      <div id="words-wrapper">
+        <div id="words"><div id="caret"></div></div>
+      </div>
+      <div id="loading">loading</div>
+      <div id="focus-warning">click or press any key to focus</div>
+    </main>
+    <div id="stats"></div>
+    <footer>
+      <span><kbd>tab</kbd> skip</span>
+      <span><kbd>esc</kbd> progress</span>
+      <span><kbd>ctrl</kbd>+<kbd>backspace</kbd> delete word</span>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

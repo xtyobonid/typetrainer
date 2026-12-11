@@ -1,0 +1,348 @@
+# Design notes: adaptive typing trainer
+
+This document covers the research behind the trainer, the decisions it is built on, and how it checks
+whether its training actually works. Each claim is labelled with how well it is supported:
+
+- **[E] Established.** Replicated empirical findings.
+- **[T] Typing-specific.** Findings from typing studies, not always replicated.
+- **[X] Extrapolated.** Findings from other motor or verbal skills, applied to typing.
+- **[H] Hypothesis.** Plausible but untested. Where possible the app measures these.
+
+## 1. Build vs. extend Monkeytype
+
+Monkeytype is licensed GPL-3.0. Its repository is a large monorepo (frontend, backend, Firebase
+auth, leaderboards). Its test page is built around fixed modes chosen by the user, and its content
+comes from static word lists. To make it adaptive we would have to rework the content pipeline,
+telemetry, and storage, and then keep merging upstream changes into a heavily modified fork.
+
+**Decision:** I built a small standalone app (vanilla TypeScript and Vite, no framework) that copies
+Monkeytype's *interaction design*: monospace word flow, smooth caret, inline error colouring,
+extra letters, backspacing into a wrong previous word, ctrl+backspace, a three-line scrolling
+view, and the serika-dark palette. **No Monkeytype source code is copied**, so the code is not bound
+by the GPL and you can choose any license. The font is Roboto Mono (Apache-2.0). Data sources:
+
+| Data | Source | License |
+|---|---|---|
+| 50k vocabulary + Zipf frequencies | `wordfreq` (Speer et al.) | data CC BY-SA 4.0 |
+| Dictionary filter (build time only, not shipped) | SCOWL-derived Hunspell en_US | permissive (SCOWL) |
+| Prose corpus | English Wikipedia extracts | CC BY-SA 4.0 |
+
+If you redistribute the app, keep the attribution for `public/data/*`. The CC BY-SA share-alike
+terms apply to those data files only, not to the code.
+
+## 2. What the research says, and what follows from it
+
+### Typing itself
+- **[T] Skilled typing is hierarchical.** An outer loop retrieves words and an inner loop runs the
+  keystrokes. Skilled typists mostly hand the inner loop whole words or chunks, and they often can't
+  report which finger typed which key (Logan & Crump, 2011, "hierarchical control"). The **word** is
+  the main unit of automaticity, with letter and bigram fluency underneath it.
+- **[T] Keystroke timing follows the typist's experience with language statistics.** Inter-keystroke
+  intervals (IKIs) are shorter for frequent letters and bigrams, and for real words compared with
+  non-words (Salthouse, 1986; Behmer & Crump, 2017; Yamaguchi & Logan, 2014). Fluency is learned
+  from exposure to those statistics.
+- **[T] Large-scale observation** (Dhakal et al., 2018, 136M keystrokes): fast typists make fewer
+  errors, overlap keypresses (rollover), and keep their IKIs more consistent. Error correction is
+  very costly for throughput.
+- **[T] Your hesitation on unfamiliar words fits the model.** A word with no stored chunk falls back
+  to sub-word or letter-level control, plus spelling retrieval. The fix is (a) fluency on the
+  sub-word sequences those words contain, and (b) wide exposure to many different mid- and
+  low-frequency words.
+
+### Learning
+- **[E] Power law of practice** (Newell & Rosenbloom, 1981). Gains shrink as practice accumulates.
+  At 107 WPM, expect slow progress and long apparent plateaus. Most of the "plateau" is noise in the
+  measurement. **Implication:** ranking weaknesses by raw frequency is a mistake. "the" already gets
+  huge natural practice, so extra reps there buy almost nothing (see `freqExponent`).
+- **[E] Spacing / distributed practice** helps retention (Cepeda et al., 2006, verbal learning). For
+  motor skills it is generally beneficial but less consistent (Lee & Genovese, 1988).
+  **Implication:** daily short sessions are good as they are. Within the app, weak words come back
+  on expanding intervals rather than being drilled in blocks.
+- **[X] Contextual interference.** Interleaved or random practice hurts performance during practice
+  but improves retention and transfer (Shea & Morgan, 1979). Reviews (Magill & Hall, 1990; Brady,
+  2004) find the effect weaker and less consistent in applied, complex skills. **Implication:**
+  targeted items are interleaved with natural words, never blocked as "type `th` 20 times".
+- **[X] Variability of practice / schema theory** (Schmidt, 1975). Practising a pattern in varied
+  contexts supports generalisation. **Implication:** a weak n-gram is practised through *many
+  different words* that contain it, with a preference for words you have typed least. Repeating
+  the same drill word would train that word, not the sequence. Per instance theory (Logan, 1988), it
+  would build word-specific memories that don't transfer.
+- **[X] Part vs. whole practice** (Naylor & Briggs, 1963; Wightman & Lintern, 1985). Tightly
+  integrated skills are better trained whole. Typing within words is tightly integrated.
+  **Implication:** isolated n-gram drills are left out. Sequences are always trained inside real
+  words, and punctuation, capitals and symbols inside real prose and code. This answers your
+  question about capitals and punctuation: train them **in context** (prose and code rounds)
+  rather than adding random punctuation to word lists.
+- **[X] Challenge point** (Guadagnoli & Lee, 2004). Learning is best at an intermediate difficulty
+  matched to the learner. **Implication:** each round mixes natural, targeted, review and exploration
+  words rather than going all-weakness, so rounds stay fluent rather than frustrating.
+- **[E, but modest] Deliberate practice** predicts expertise, but explains less variance than first
+  claimed (Macnamara et al., 2014). Targeted practice is reasonable. It is not magic.
+- **[E] Specificity of practice / near transfer.** Transfer is mostly near. **Implication:** practise
+  what you actually type: prose, chat and code. This is why prose and code rounds exist and why
+  benchmarks use natural text.
+
+### Existing trainers
+- **Keybr:** introduces letters gradually and uses Markov-generated pseudo-words with per-key speed
+  targets. Excellent for learning touch typing, but tuned for beginners. Pseudo-words are a poor
+  fit at your level because real-word chunking matters ([T]).
+- **Monkeytype:** no adaptation. The "weakspot" funbox biases word choice toward weak characters
+  (character level only, no persistence across tests, no evaluation).
+- **ngram-type and similar:** blocked bigram/trigram drills. The opposite of what the
+  contextual-interference and part/whole findings suggest at a high skill level ([X]).
+- **TypingClub / typing.com:** fixed curricula.
+- None of them measure **transfer** on held-out material, and none run experiments. That is the gap
+  this app fills.
+
+### Challenges to the original brief
+1. **"Maximise improvement" has to be measured on material the algorithm can't optimise.** Practice
+   WPM is biased by content selection, because it rises when the algorithm serves easier text. Only
+   the held-out benchmarks count.
+2. **With one user, comparing strategies has very low statistical power** (§5). For one person, most
+   "AI vs. algorithm" comparisons will not reach a conclusion in any reasonable time. The app
+   therefore uses a design that does work within one person: randomising at the level of individual
+   *items*.
+3. **AI is not where most of the value is** (§6). Sound measurement and a cost-aware weakness model
+   matter more.
+4. **Hesitation is an outcome in its own right.** WPM can stay flat while pauses longer than 500 ms
+   on unfamiliar words disappear, and for real-world typing that is arguably the outcome you care
+   about most. Benchmarks track it.
+
+## 3. How the trainer adapts
+
+```
+keystrokes ──► engine (pure state machine) ──► raw log (IndexedDB, immutable)
+                                                   │ replay (deterministic)
+                                                   ▼
+                    analysis: clean IKIs with 2-char context, first-attempt errors,
+                    word timing, word-initiation latency, hesitations
+                                                   ▼
+                    learner model (rebuildable from the log at any time)
+                      chars / bigrams / trigrams: EWMA log-IKI, first-try error rate
+                      words: speed, errors, initiation latency, spaced-review schedule
+                                                   ▼
+                    weakness ranking (cost model) ──► generator ──► next round
+                                  ▲
+                    versioned policy (bounded parameters)
+```
+
+**Cost model.** For each sequence `g`, with Bayesian shrinkage toward the typist's own baseline:
+
+```
+deficit(g)  = max(0, IKI(g) - baseline·(1+noiseMargin)) + max(0, err(g) - err_global)·errorPenaltyMs
+priority(g) = freq(g)^freqExponent · deficit(g) + exploration bonus (decays with sample count)
+```
+
+- `freq` is the natural-language frequency of the sequence: Zipf-weighted vocabulary, plus
+  punctuation and symbol n-grams from the prose and code corpus.
+- The baseline for a trigram is its own final bigram, so a trigram only ranks high when it is a
+  problem *in that specific context*.
+- `freqExponent < 1` encodes the power-law argument above [H, tunable].
+
+**Rounds.** Rounds are about 30 words and flow continuously. The next round appears the moment the
+last one ends, with no results screen. Round types and their default shares:
+
+| Round type | Share | Content |
+|---|---|---|
+| Words | 50% | 35% natural (p ∝ 10^(0.6·zipf) — flatter than real text, so mid-frequency words appear more often), 35% targeted (varied words containing 3 chosen weak sequences), 15% spaced review (words that were slow or wrong, intervals 10 min → ×3), 15% exploration (never-typed, less common words) |
+| Prose | 35% | Wikipedia sentences, chosen to contain current weaknesses |
+| Code | 15% | Synthetic statements in several languages with real-word identifiers, templates weighted toward weak symbol sequences |
+
+## 4. Measurement
+
+- **Held-out vocabulary.** About 10% of words below rank 300 are chosen by hash and **never
+  appear in practice word rounds**. They can still occur naturally inside prose: there is no way to
+  remove them from real sentences, and real-world typing includes them too.
+- **Held-out prose.** About 20% of source articles, chosen by hash, are never used for practice.
+- **Daily benchmarks.** These run automatically after 2 warm-up rounds, standardising time-of-
+  session effects:
+  - **(a)** 40 held-out words, sampled flatter than real text, so it is effectively an
+    "unfamiliar vocabulary" test.
+  - **(b)** About 260 characters of held-out prose.
+
+  Both are seeded by date and fixed by a versioned definition (`ASSESSMENT.version`), independent
+  of the training policy. A benchmark looks like any other round. Each one records:
+  - WPM and accuracy
+  - pauses longer than 500 ms per 100 words
+  - median and 90th-percentile IKI
+- **Unfamiliar-word penalty.** Every practice round compares speed on clean words typed for the
+  first time with speed on words seen before. It is a continuous transfer signal. Caveat: novel
+  words are also rarer and longer. That confound stays roughly constant while the policy is fixed,
+  so the *trend* is what to read.
+- **Integrity.** The raw keystroke log is the single source of truth. The model is a cache with a
+  version number; it rebuilds automatically after a crash or a model change, and you can rebuild it
+  manually. Writes are serialised. The app requests persistent storage. You can export all data and
+  restore it in a single transaction.
+
+## 5. Experiments within one person
+
+Assume benchmark noise of about σ = 3–4 WPM per day, and a realistic difference between strategies
+of about 1 WPM a month at your level. An ABAB policy crossover would then need **hundreds of days
+per arm**, and skill carries over between arms anyway. Comparing whole strategies for a single user
+can only detect large effects (≥ 3 WPM needs roughly a month per arm).
+
+**What does work is item-level randomisation.** A fixed, hash-chosen 20% of sequences
+(`controlFraction`) are *never targeted*; they only appear naturally. Each week the coach report
+compares how much last week's weak sequences improved in the targeted arm against the control arm.
+Both arms regress to the mean equally, so the difference between them estimates what targeting
+itself does. Each week provides dozens of items, which gives far more statistical power than
+comparing days.
+
+Comparing whole policies, including AI-proposed against purely algorithmic ones, really needs many
+users randomised by person. The data format is designed for that (policy ID on every round), but
+it is outside what one user can test.
+
+## 6. Does AI coaching add value?
+
+| Possible role | Verdict |
+|---|---|
+| Real-time adaptation | **No.** The algorithm is faster, deterministic and free. |
+| Tuning parameters from weekly reports | **Marginal.** With this noise level an LLM has no more evidence than a bandit, and it tends to over-read short trends. Its proposals are allowed only as *bounded, versioned* policies, and judged by the experiments above. |
+| Generating natural text that contains target sequences, in your registers (chat, email, your programming languages) | **Real value.** This is hard to do algorithmically, can be cached, and can be generated offline in batches, so it adds no latency while typing. Top candidate for the next AI feature. |
+| Qualitative diagnosis (patterns a fixed model misses, e.g. errors clustered after shift or with one hand) and explanations | **Some value.** Cheap at one call per week. |
+| A methodology that evolves itself | Only as a proposer feeding the experiment framework. It cannot be the judge of its own changes. |
+
+**Today:** progress → *copy coach report* produces a self-contained prompt with your data, the
+parameter bounds, and a request for a JSON policy. Paste it into any LLM, then paste the reply into
+the policy editor. It is validated, clamped, versioned, tagged `ai`, and can be reverted with one
+click. There is no API key, no cost, and no coupling. A direct API integration is a small next step
+once this has proven useful.
+
+## 7. Feedback and the sense of progress (v0.2)
+
+Motivation matters for a tool you are meant to open every day. How feedback is delivered also
+affects how well you learn, so this feature is designed around the research below.
+
+- **[E] Goal clarity and feedback sustain effort** (Locke & Latham's goal-setting research).
+  Knowing *what* you are working on and *that* it is moving is motivating in its own right.
+- **[E] Too much feedback becomes a crutch** in motor learning. This is the guidance hypothesis
+  (Salmoni, Schmidt & Walter, 1984); summary feedback that fades over time tends to produce better
+  retention than constant feedback.
+  - **Implication:** the trainer gives one quiet caption per round, plus a card only every ~6
+    rounds, after benchmarks, or at milestones. Feedback always appears *between* rounds, and it
+    dims once you start typing.
+- **[X] Attention on the text, not the fingers.** An external focus tends to beat an internal one
+  (Wulf, 2013).
+  - **Implication:** the trainer marks *sequences in the text* rather than giving finger
+    instructions.
+- **[X] Autonomy and positive expectancies** (the OPTIMAL theory: Wulf & Lewthwaite, 2016;
+  moderate evidence with some replication concerns). Real improvements are worth showing. Fake
+  ones are not.
+  - **Implication:** every "you improved" claim needs a frozen baseline or a daily snapshot, at
+    least 20–60 samples, and a change of 15% or more. That threshold sits above the noise in the
+    smoothed estimates (about ±6–9%). Benchmark results are framed against your own day-to-day
+    spread.
+
+What you see:
+
+| Where | What it shows |
+|---|---|
+| Round caption | The focus sequences, the number of review words and new words, or what a prose or code passage was chosen for |
+| In the text | Dotted marks under the focus sequences |
+| Between rounds, occasionally | One card at a time: benchmark read-out, progress since you started or this week, sequences that are no longer weak spots, words recovered or graduated from review, what's next and why, milestones, and a library of "how it works" explainers with evidence grades |
+| Progress → coach | All of the above in one place: working on, up next, faster since you started, this week, no longer weak spots, and how it works |
+
+**Optional AI coach.** Once a day, after the benchmarks and in the background, it receives a
+compact factual summary of a few KB. It writes a short note: what you're working on, recent
+progress, what comes next, and one tip. The note appears as a card and in the coach section.
+- The AI is told to use only the numbers it is given and never to change training.
+- It costs about one cheap call a day. If the call fails or no API key is set, nothing breaks.
+- The key is stored only in the browser and is never exported.
+
+Telling you *why* you practise something adds very little cost to training. Writing that
+explanation in natural language is an area where an LLM genuinely does well.
+
+Technical notes:
+- Model v2 adds a frozen "when you started" baseline for each sequence and daily snapshots. A
+  v1 database is migrated automatically: snapshots are rebuilt from the raw log.
+- Review intervals now advance only when a word is typed fluently *at or after* its due time.
+  Before this fix, common words typed repeatedly within one round "graduated" instantly.
+
+## 8. Automatic backups and AI practice text (v0.3)
+
+### Backups
+The local server (`npm start` / `npm run dev`) has a small endpoint that accepts requests from this
+machine only.
+- Once a day, the app sends a gzipped full export. It does this at startup, or after the first
+  round of the day.
+- The server writes it atomically to `backups/typing-trainer-YYYY-MM-DD.json.gz`.
+- It keeps the last 7 daily backups plus the first backup of each of the last 12 months.
+- Serialisation is done in chunks, so a large history doesn't freeze typing.
+- **restore backup** accepts the `.json.gz` files directly.
+- API keys are never written to a backup.
+
+### AI practice passages
+This is the place where an LLM does something the algorithm can't: realistic text in *your*
+styles (chat, email, notes, docs, code in your languages) that naturally contains your current
+weak sequences.
+- **Generated off the typing path.** When fewer than 4 passages are cached, the app makes one
+  background call. Batches are at least 15 minutes apart, and passages are written for the top
+  multi-character weak sequences.
+- **Validated before use.** A passage must be plain ASCII, between 60 and 450 characters, in a
+  register you selected, and must actually contain at least one target. Each passage records which
+  targets it contains.
+- **Used up after one round.** Passages older than 3 days are dropped because the weak spots will
+  have moved on.
+- **Served for a share of prose and code rounds** (`aiShare`, 0.5 by default). The caption reads
+  `chat · AI-written for ‘ght’ …`. If nothing is cached, or no key is set, the normal corpus is
+  used.
+- **Daily cap.** Every AI feature together is limited to 8 calls a day (`MAX_CALLS_PER_DAY`).
+- **Can be checked later.** AI rounds are tagged (source `ai`, `register`), so their effect can be
+  compared with corpus rounds.
+- **[H] Untested hypothesis:** practice in your own registers transfers better to your real-world
+  typing than encyclopedic prose (specificity of practice). The benchmarks are the test.
+
+## 9. Strict space and multi-line code (v0.4)
+
+### Strict space (default)
+- **What changed:** a space or Enter typed before a word is complete is now inserted as a wrong
+  character, as it would be in a text editor. You fix it with backspace. Only a separator typed at
+  or past the end of the word moves on.
+- **Monkeytype's skipping behaviour remains as a setting.** Monkeytype skips because it is a test:
+  skipping keeps one slip from cascading into the rest of the word.
+- **Why strict suits training better:**
+  - Real-world typing doesn't skip.
+  - Every remaining letter actually gets typed and measured.
+  - A premature space is recorded as an error on the letter that was missing.
+- **Old rounds are unaffected.** Each round records the mode it was typed with (`spaceMode`), and
+  rounds recorded before this change replay with the old rule, so no history is reinterpreted.
+
+### Multi-line code
+- **Line structure:** code rounds are now real blocks: openers, indented bodies, closers. They come
+  in JS/TS, Python, or shell/SQL one-liners. The AI's code passages keep their line breaks too.
+- **Enter is required at the end of each line,** shown as `↵`. Indentation is displayed but not
+  typed, because editors indent automatically.
+- **Separators are part of the sequence model.** Each word's separator is recorded (`seps`), so
+  sequences such as `{↵`, `;↵` and `↵}` are measured. They can also become targets, using
+  frequencies estimated from multi-line code samples.
+
+### Review-queue fix
+Word-level stats and spaced review now apply only to plain vocabulary words. Before, tokens such as
+`lakes,` or `fetch(...)` could enter the review queue and show up in lowercase word rounds. They are
+still measured at the sequence level. Model v3 rebuilds itself automatically.
+
+## 10. Roadmap / todo
+
+Done:
+- [x] v0.1: typing UI, telemetry, learner model, generator, benchmarks, policies, export, coach
+  report.
+- [x] v0.2: captions, focus marks, insight cards, coach section, daily snapshots, optional AI
+  daily note.
+- [x] v0.3: automatic local backups; AI practice passages in your registers.
+- [x] v0.4: strict space; multi-line code with Enter and indentation.
+- [x] v0.5: weekly summary card (practice time, benchmark week-over-week, biggest gain, and the
+  result of the targeting experiment, worded honestly). Trends on the progress page: a weekly
+  table and per-sequence charts drawn from daily snapshots.
+
+- [x] v0.6: key releases are captured, giving rollover (the next key pressed before the previous
+  one is released) and hold time. Rollover is recorded for each sequence and overall, shown on the
+  progress page and in benchmarks, and covered by a card and an explainer. It is a diagnostic only:
+  it is **not** targeted, because there is no evidence that training it directly helps [H].
+  Also new: a descriptive readout comparing AI-written rounds with corpus rounds, explicitly
+  labelled as non-causal.
+
+Next:
+- [ ] Day-level randomisation of AI passages (on/off days), so that benchmarks can test whether
+  AI-written text in your own styles transfers better than corpus text. One person gives low
+  statistical power; the readout will state the uncertainty.
+- [ ] Rotation of the held-out set.

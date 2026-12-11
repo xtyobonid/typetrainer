@@ -1,0 +1,123 @@
+import "@fontsource/roboto-mono/400.css";
+import "@fontsource/roboto-mono/500.css";
+import "./style.css";
+import { App } from "./app";
+import { caption, type Card } from "./coach/insights";
+import type { KeyEvent, RoundRecord, RoundSpec } from "./core/types";
+import { renderStats } from "./ui/stats-view";
+import { TypingView } from "./ui/typing-view";
+
+const $ = (id: string) => document.getElementById(id)!;
+
+const LABEL: Record<string, string> = {
+  "assess-words": "benchmark · held-out words",
+  "assess-prose": "benchmark · held-out prose",
+};
+
+function status(rec: RoundRecord | null, app: App): void {
+  const el = $("status");
+  const today = `today ${app.roundsToday} · ${(app.msToday / 60000).toFixed(1)} min`;
+  if (!rec) {
+    el.textContent = today;
+    return;
+  }
+  const s = rec.summary;
+  const label = LABEL[rec.purpose] ?? rec.kind;
+  el.replaceChildren();
+  const strong = document.createElement("span");
+  strong.className = "last";
+  strong.textContent = `${Math.round(s.wpm)} wpm  ${Math.round(s.acc * 100)}%`;
+  el.append(strong, `  ${label}  ·  ${today}`);
+  el.classList.remove("pulse");
+  void el.offsetWidth;
+  el.classList.add("pulse");
+}
+
+/** Cards appear between rounds, dim once typing starts, and clear after that round. */
+function showCard(card: Card | null): void {
+  const el = $("card");
+  el.classList.remove("dim");
+  if (!card) {
+    el.classList.remove("visible");
+    return;
+  }
+  const title = document.createElement("div");
+  title.className = "card-title";
+  title.textContent = card.title;
+  if (card.tag) {
+    const tag = document.createElement("span");
+    tag.className = "card-tag";
+    tag.textContent = ` ${card.tag}`;
+    tag.title = "[E] established · [T] typing research · [X] extrapolated from other skills · [H] hypothesis being tested";
+    title.append(tag);
+  }
+  const body = document.createElement("div");
+  body.className = "card-body";
+  body.textContent = card.body;
+  el.replaceChildren(title, body);
+  el.classList.remove("visible");
+  void el.offsetWidth;
+  el.classList.add("visible");
+}
+
+async function main(): Promise<void> {
+  const loading = $("loading");
+  let app: App;
+  try {
+    app = await App.init((m) => (loading.textContent = m));
+  } catch (e) {
+    loading.textContent = `failed to start: ${(e as Error).message}`;
+    throw e;
+  }
+  loading.remove();
+  if (import.meta.env.DEV) (window as unknown as { __app: App }).__app = app; // debugging aid
+
+  const statsEl = $("stats");
+  let statsOpen = false;
+
+  const next = () => {
+    const spec = app.nextSpec();
+    view.load(spec, app.ui.highlight);
+    $("mode").textContent = app.ui.captions ? caption(spec) : spec.purpose === "practice" ? spec.kind : "";
+  };
+
+  const view = new TypingView($("words-wrapper"), $("words"), $("caret"), {
+    onStart() {
+      $("card").classList.add("dim");
+    },
+    onComplete(spec: RoundSpec, events: KeyEvent[], ups: number[]) {
+      const res = app.record(spec, events, false, ups);
+      status(res?.record ?? null, app);
+      showCard(res?.card ?? null);
+      next();
+    },
+    onSkip(spec: RoundSpec, events: KeyEvent[], ups: number[]) {
+      if (events.length) app.record(spec, events, true, ups);
+      status(null, app);
+      showCard(null);
+      next();
+    },
+    onEscape: () => toggleStats(),
+  });
+
+  function toggleStats(): void {
+    statsOpen = !statsOpen;
+    document.body.classList.toggle("stats-open", statsOpen);
+    view.setActive(!statsOpen);
+    if (statsOpen) {
+      statsEl.scrollTop = 0;
+      statsEl.replaceChildren("loading…");
+      void renderStats(statsEl, app);
+    } else if (!view.inProgress) {
+      next(); // policy or display settings may have changed
+    }
+  }
+
+  $("stats-link").onclick = toggleStats;
+  window.addEventListener("blur", () => document.body.classList.add("blurred"));
+  window.addEventListener("focus", () => document.body.classList.remove("blurred"));
+  status(null, app);
+  next();
+}
+
+void main();

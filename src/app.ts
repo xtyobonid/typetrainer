@@ -1,0 +1,468 @@
+import { buildDigest, callLlm, DEFAULT_AI, MAX_CALLS_PER_DAY, writeCoachNote, type AiSettings, type CoachNote } from "./coach/ai";
+import { benchPoints, CardScheduler, initialCardState, type BenchPoint, type Card, type CardState } from "./coach/insights";
+import { analyze } from "./core/analysis";
+import { DB } from "./core/db";
+import { computeMetrics } from "./core/metrics";
+import { APP_VERSION, localDate, type KeyEvent, type Purpose, type RoundRecord, type RoundSpec } from "./core/types";
+import { buildPassagePrompt, parsePassages, pickPassage, type Passage } from "./gen/ai-text";
+import { Generator, type Corpus } from "./gen/generator";
+import { autoBackup } from "./io/backup";
+import type { ExternalResult } from "./io/monkeytype";
+import { Learner, type DailySnapshot } from "./model/learner";
+import { Vocab } from "./model/vocab";
+import { DEFAULT_POLICY, makePolicy, validateParams, type Policy } from "./policy/policy";
+
+/** Benchmarks are taken after this many practice rounds each day (warm-up). */
+export const WARMUP_ROUNDS = 2;
+
+interface AssessState {
+  date: string;
+  done: Purpose[];
+}
+
+export interface UiSettings {
+  /** one-line description of each round */
+  captions: boolean;
+  /** subtle marks under target sequences in untyped text */
+  highlight: boolean;
+  /** occasional between-round cards */
+  cards: boolean;
+  /** practice rounds between cards */
+  cardEvery: number;
+  /** what space/Enter do before a word is complete */
+  spaceMode: "strict" | "skip";
+  /** how often code rounds appear */
+  codeRounds: "normal" | "less" | "off";
+}
+
+export const DEFAULT_UI: UiSettings = { captions: true, highlight: true, cards: true, cardEvery: 6, spaceMode: "strict", codeRounds: "normal" };
+
+const CODE_SHARE = { normal: 1, less: 0.4, off: 0 } as const;
+
+export interface RoundResult {
+  record: RoundRecord;
+  card: Card | null;
+}
+
+export class App {
+  learner = new Learner();
+  policy: Policy = DEFAULT_POLICY;
+  policies: Policy[] = [DEFAULT_POLICY];
+  generator!: Generator;
+  vocab!: Vocab;
+  corpus!: Corpus;
+  snapshots: DailySnapshot[] = [];
+  benches: BenchPoint[] = [];
+  ui: UiSettings = { ...DEFAULT_UI };
+  ai: AiSettings = { ...DEFAULT_AI };
+  coachNote: CoachNote | null = null;
+  coachError = "";
+  private coachBusy = false;
+  aiPool: Passage[] = [];
+  aiUsage = { date: "", calls: 0 };
+  aiTextError = "";
+  private aiTextBusy = false;
+  private lastBatchAt = 0;
+  private backupBusy = false;
+  private backupDate = "";
+  private cards = new CardScheduler(initialCardState());
+  private assess: AssessState = { date: "", done: [] };
+  practiceToday = 0;
+  roundsToday = 0;
+  msToday = 0;
+  private saveChain: Promise<void> = Promise.resolve();
+
+  private constructor(public db: DB) {}
+
+  static async init(onProgress: (msg: string) => void): Promise<App> {
+    const db = await DB.open();
+    const app = new App(db);
+    onProgress("loading vocabulary");
+    const [words, corpus] = await Promise.all([
+      fetch(import.meta.env.BASE_URL + "data/words.json").then((r) => r.json() as Promise<[string, number][]>),
+      fetch(import.meta.env.BASE_URL + "data/sentences.json")
+        .then((r) => (r.ok ? (r.json() as Promise<Corpus>) : { train: [], heldout: [] }))
+        .catch(() => ({ train: [], heldout: [] })),
+    ]);
+    app.vocab = new Vocab(words);
+    app.corpus = corpus;
+    app.generator = new Generator(app.vocab, corpus, () => app.learner);
+
+    const stored = (await db.all<Policy>("policies")).map((p) => ({ ...p, params: validateParams(p.params).params }));
+    app.policies = [DEFAULT_POLICY, ...stored.sort((a, b) => a.createdAt - b.createdAt)];
+    const activeId = await db.get<string>("activePolicy");
+    app.policy = app.policies.find((p) => p.id === activeId) ?? DEFAULT_POLICY;
+    app.ui = { ...DEFAULT_UI, ...((await db.get<UiSettings>("ui")) ?? {}) };
+    app.ai = { ...DEFAULT_AI, ...((await db.get<AiSettings>("aiSettings")) ?? {}) };
+    app.coachNote = (await db.get<CoachNote>("coachNote")) ?? null;
+    app.aiUsage = (await db.get<App["aiUsage"]>("aiUsage")) ?? { date: "", calls: 0 };
+    // Passages are written for the weak spots of the moment; stale ones are dropped.
+    app.aiPool = ((await db.get<Passage[]>("aiPool")) ?? []).filter((p) => Date.now() - p.createdAt < 3 * 86_400_000);
+    app.generator.aiSource = (kind, focus) => app.takePassage(kind, focus);
+    app.cards = new CardScheduler({ ...initialCardState(), ...((await db.get<CardState>("cardState")) ?? {}) }, app.ui.cardEvery);
+
+    // Learner: snapshot + replay of anything recorded after it (crash-safe).
+    onProgress("loading model");
+    app.snapshots = (await db.all<DailySnapshot>("snapshots")).sort((a, b) => a.date.localeCompare(b.date));
+    const snap = Learner.fromJSON(await db.get("learner"));
+    if (snap) {
+      app.learner = snap;
+      const rest = await db.roundsAfter(snap.lastRoundId);
+      if (rest.length) await app.replay(rest, true);
+    } else {
+      await app.rebuildModel(onProgress);
+    }
+
+    const today = localDate();
+    app.assess = (await db.get<AssessState>("assess")) ?? { date: today, done: [] };
+    const todays = await db.roundsByDate(today);
+    app.roundsToday = todays.length;
+    app.practiceToday = todays.filter((r) => r.purpose === "practice").length;
+    app.msToday = todays.reduce((a, r) => a + r.summary.durationMs, 0);
+    const benchRounds = [...(await db.roundsByPurpose("assess-words")), ...(await db.roundsByPurpose("assess-prose"))];
+    app.benches = benchPoints(benchRounds.sort((a, b) => a.ts - b.ts));
+    app.backupIfDue();
+    app.maybeRefillPool();
+    return app;
+  }
+
+  /** Take the start-of-day snapshot the first time a day is seen. */
+  private snapshotIfNewDay(date: string, sink: DailySnapshot[]): void {
+    const last = this.snapshots.at(-1);
+    if (last && last.date >= date) return;
+    const s = this.learner.snapshot(date);
+    this.snapshots.push(s);
+    sink.push(s);
+  }
+
+  private async replay(rounds: RoundRecord[], snapshots: boolean): Promise<void> {
+    const fresh: DailySnapshot[] = [];
+    for (const r of [...rounds].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))) {
+      if (snapshots) this.snapshotIfNewDay(r.date, fresh);
+      const an = analyze(r.words, r.events, this.learner.hesitationMs(3), { seps: r.seps, mode: r.spaceMode ?? "skip", ups: r.ups });
+      this.learner.update(an, r.ts + r.summary.durationMs, (w) => this.trackWord(w));
+      this.learner.lastRoundId = Math.max(this.learner.lastRoundId, r.id ?? 0);
+    }
+    if (fresh.length) await this.db.putMany("snapshots", fresh);
+  }
+
+  /**
+   * Recompute the whole model (and daily snapshots) from the immutable raw
+   * keystroke log. With `until`, builds a past model without touching state.
+   */
+  async rebuildModel(onProgress: (msg: string) => void = () => undefined, until = Infinity): Promise<Learner> {
+    const all = (await this.db.all<RoundRecord>("rounds")).filter((r) => r.ts < until);
+    const keep = this.learner;
+    const keepSnaps = this.snapshots;
+    this.learner = new Learner();
+    onProgress(`rebuilding model from ${all.length} rounds`);
+    const full = until === Infinity;
+    if (full) {
+      this.snapshots = [];
+      await this.db.clear("snapshots");
+    }
+    await this.replay(all, full);
+    const built = this.learner;
+    if (!full) {
+      this.learner = keep;
+      this.snapshots = keepSnaps;
+      return built;
+    }
+    await this.db.set("learner", built.toJSON());
+    return built;
+  }
+
+  /**
+   * Word-level stats and spaced review only for plain vocabulary words. Tokens
+   * like "lakes," or "fetch(`/api`)" are still measured at the sequence level,
+   * but must not end up in the review queue of lowercase word rounds.
+   */
+  trackWord(w: string): boolean {
+    const r = this.vocab.rank.get(w);
+    return r !== undefined && !this.vocab.heldout[r];
+  }
+
+  private rollDay(): void {
+    const today = localDate();
+    if (this.assess.date !== today) {
+      this.assess = { date: today, done: [] };
+      this.practiceToday = 0;
+      this.roundsToday = 0;
+      this.msToday = 0;
+      this.backupIfDue();
+    }
+  }
+
+  /** Daily backup to <project>/backups via the local server, off the typing path. */
+  backupIfDue(delayMs = 1500): void {
+    if (this.backupBusy || this.backupDate === localDate()) return;
+    this.backupBusy = true;
+    setTimeout(() => {
+      this.flush()
+        .then(() => autoBackup(this.db))
+        .then(async (info) => {
+          const last = info ?? (await this.db.get<{ date: string }>("lastBackup"));
+          if (last) this.backupDate = last.date;
+        })
+        .catch((e) => {
+          console.warn("automatic backup unavailable:", (e as Error).message);
+          this.backupDate = localDate(); // don't retry every round; try again tomorrow
+        })
+        .finally(() => (this.backupBusy = false));
+    }, delayMs);
+  }
+
+  /** The active policy with the user's content preferences applied (e.g. fewer or no code rounds). */
+  private effectivePolicy(): Policy {
+    const share = CODE_SHARE[this.ui.codeRounds] ?? 1;
+    if (share === 1) return this.policy;
+    const kw = this.policy.params.kindWeights;
+    return { ...this.policy, params: { ...this.policy.params, kindWeights: { ...kw, code: kw.code * share } } };
+  }
+
+  nextSpec(): RoundSpec {
+    this.rollDay();
+    const mode = this.ui.spaceMode;
+    if (this.practiceToday >= WARMUP_ROUNDS) {
+      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date), spaceMode: mode };
+      if (!this.assess.done.includes("assess-prose")) return { ...this.generator.assessProse(this.assess.date), spaceMode: mode };
+    }
+    return { ...this.generator.practice(this.effectivePolicy()), spaceMode: mode };
+  }
+
+  /** Persist a finished (or skipped) round, fold it into the model, maybe pick a card. */
+  record(spec: RoundSpec, events: KeyEvent[], aborted: boolean, ups?: number[]): RoundResult | null {
+    this.rollDay();
+    if (spec.purpose !== "practice" && !this.assess.done.includes(spec.purpose)) {
+      // A skipped benchmark is not retried today: it would otherwise block practice.
+      this.assess.done.push(spec.purpose);
+      const a = { ...this.assess, done: [...this.assess.done] };
+      this.enqueue(() => this.db.set("assess", a));
+    }
+    if (events.length < 2) return null;
+    const ts = Date.now();
+    const date = localDate();
+    const newSnaps: DailySnapshot[] = [];
+    this.snapshotIfNewDay(date, newSnaps);
+    const an = analyze(spec.words, events, this.learner.hesitationMs(this.policy.params.hesitationFactor), {
+      seps: spec.seps,
+      mode: spec.spaceMode ?? "skip",
+      ups,
+    });
+    const metrics = computeMetrics(an, (w) => this.learner.words.has(w));
+    const record: RoundRecord = {
+      ...spec,
+      ts: ts - Math.round(an.summary.durationMs),
+      date,
+      events,
+      ...(ups ? { ups: [...ups] } : {}),
+      aborted,
+      summary: an.summary,
+      metrics,
+      appVersion: APP_VERSION,
+    };
+    const before = { ...this.learner.totals };
+    const upd = this.learner.update(an, ts, (w) => this.trackWord(w));
+    this.roundsToday++;
+    if (spec.purpose === "practice") this.practiceToday++;
+    this.msToday += an.summary.durationMs;
+    if (spec.purpose !== "practice" && !aborted) this.benches.push(...benchPoints([record]));
+
+    let card: Card | null = null;
+    if (this.ui.cards) {
+      try {
+        this.cards.every = this.ui.cardEvery;
+        card = this.cards.next({
+          learner: this.learner,
+          before,
+          record,
+          events: upd,
+          snapshots: this.snapshots,
+          benches: this.benches,
+          freq: this.generator.freqTable(this.policy),
+          params: this.policy.params,
+          targets: this.generator.targets(this.policy),
+          coachNote: this.coachNote && this.coachNote.date === date ? { headline: this.coachNote.headline, body: `${this.coachNote.body} ${this.coachNote.plan}` } : null,
+        });
+      } catch (e) {
+        console.error("card failed", e); // feedback must never break training
+      }
+    }
+    const cardState = { ...this.cards.state };
+
+    this.enqueue(async () => {
+      if (newSnaps.length) await this.db.putMany("snapshots", newSnaps);
+      const id = await this.db.addRound(record);
+      record.id = id;
+      this.learner.lastRoundId = Math.max(this.learner.lastRoundId, id);
+      await this.db.set("learner", this.learner.toJSON());
+      await this.db.set("cardState", cardState);
+    });
+    this.maybeWriteCoachNote();
+    this.maybeRefillPool();
+    this.backupIfDue();
+    return { record, card };
+  }
+
+  // ------------------------------------------------------------------ AI coach
+
+  get aiReady(): boolean {
+    return !!(this.ai.apiKey && this.ai.model);
+  }
+
+  /** Daily budget shared by every AI feature. */
+  private takeCall(): boolean {
+    const today = localDate();
+    if (this.aiUsage.date !== today) this.aiUsage = { date: today, calls: 0 };
+    if (this.aiUsage.calls >= MAX_CALLS_PER_DAY) return false;
+    this.aiUsage.calls++;
+    const u = { ...this.aiUsage };
+    void this.db.set("aiUsage", u);
+    return true;
+  }
+
+  takePassage(kind: "prose" | "code", focus: string[]): Passage | undefined {
+    const p = pickPassage(this.aiPool, kind, focus);
+    if (p) {
+      this.aiPool = this.aiPool.filter((x) => x.id !== p.id);
+      const pool = [...this.aiPool];
+      this.enqueue(() => this.db.set("aiPool", pool));
+    }
+    return p;
+  }
+
+  /**
+   * Keep a small cache of AI passages written for the current weak spots.
+   * One batch call at a time, at most every 15 minutes, within the daily cap.
+   */
+  maybeRefillPool(): void {
+    const a = this.ai;
+    // Don't ask for code passages when code rounds are switched off.
+    const registers = this.ui.codeRounds === "off" ? a.registers.filter((r) => r !== "code") : a.registers;
+    if (!this.aiReady || !a.practiceText || !registers.length || this.aiTextBusy) return;
+    const usable = this.aiPool.filter((p) => this.ui.codeRounds !== "off" || p.kind !== "code");
+    if (usable.length >= 4 || Date.now() - this.lastBatchAt < 15 * 60_000) return;
+    if (!this.takeCall()) return;
+    this.aiTextBusy = true;
+    this.lastBatchAt = Date.now();
+    // Single letters are trivially present in any text; ask for real sequences.
+    const targets = this.generator
+      .targets(this.policy)
+      .map((t) => t.gram)
+      .filter((g) => g.trim().length >= 2 || /[^a-z ]/.test(g))
+      .slice(0, 10);
+    const { system, user } = buildPassagePrompt(registers, a.languages, targets, 8);
+    callLlm(a, system, user, fetch, 2500)
+      .then(async (raw) => {
+        const fresh = parsePassages(raw, registers, targets, a.model);
+        if (!fresh.length) throw new Error("no usable passages in response");
+        this.aiPool = [...this.aiPool, ...fresh].slice(-24);
+        this.aiTextError = "";
+        const pool = [...this.aiPool];
+        await this.enqueue(() => this.db.set("aiPool", pool));
+      })
+      .catch((e) => {
+        this.aiTextError = `${new Date().toLocaleTimeString()}: ${(e as Error).message}`;
+      })
+      .finally(() => (this.aiTextBusy = false));
+  }
+
+  coachDigest() {
+    return buildDigest({
+      learner: this.learner,
+      snapshots: this.snapshots,
+      benches: this.benches,
+      freq: this.generator.freqTable(this.policy),
+      targets: this.generator.targets(this.policy),
+      policy: this.policy,
+      today: localDate(),
+    });
+  }
+
+  /** Once per day, after both benchmarks, in the background. Never blocks typing. */
+  private maybeWriteCoachNote(): void {
+    const today = localDate();
+    if (!this.aiReady || !this.ai.daily || this.coachBusy) return;
+    if (this.coachNote?.date === today || this.coachError.startsWith(today)) return;
+    if (!this.assess.done.includes("assess-words") || !this.assess.done.includes("assess-prose")) return;
+    void this.writeCoachNote().catch(() => undefined);
+  }
+
+  async writeCoachNote(): Promise<CoachNote> {
+    if (!this.takeCall()) throw new Error(`daily AI call limit (${MAX_CALLS_PER_DAY}) reached`);
+    this.coachBusy = true;
+    const today = localDate();
+    try {
+      const note = await writeCoachNote(this.ai, this.coachDigest(), today);
+      this.coachNote = note;
+      this.coachError = "";
+      await this.db.set("coachNote", note);
+      const history = (await this.db.get<CoachNote[]>("coachNotes")) ?? [];
+      await this.db.set("coachNotes", [...history, note].slice(-90));
+      return note;
+    } catch (e) {
+      this.coachError = `${today}: ${(e as Error).message}`;
+      throw e;
+    } finally {
+      this.coachBusy = false;
+    }
+  }
+
+  async saveAi(s: AiSettings): Promise<void> {
+    this.ai = s;
+    this.coachError = "";
+    this.aiTextError = "";
+    this.lastBatchAt = 0;
+    await this.db.set("aiSettings", s);
+    this.maybeRefillPool();
+  }
+
+  async saveUi(s: UiSettings): Promise<void> {
+    this.ui = s;
+    await this.db.set("ui", s);
+  }
+
+  // ------------------------------------------------------------------ misc
+
+  /** Serialise writes so a slow write can never reorder or interleave with another. */
+  enqueue(fn: () => Promise<void>): Promise<void> {
+    this.saveChain = this.saveChain.then(fn).catch((e) => console.error("persist failed", e));
+    return this.saveChain;
+  }
+
+  flush(): Promise<void> {
+    return this.saveChain;
+  }
+
+  async activatePolicy(p: Policy): Promise<void> {
+    if (!this.policies.some((x) => x.id === p.id)) {
+      this.policies.push(p);
+      await this.db.put("policies", p);
+    }
+    this.policy = p;
+    await this.db.set("activePolicy", p.id);
+  }
+
+  async createPolicy(params: unknown, author: Policy["author"], note: string): Promise<Policy> {
+    const p = makePolicy(params, author, note, this.policy.id);
+    await this.activatePolicy(p);
+    return p;
+  }
+
+  async importExternal(results: ExternalResult[]): Promise<number> {
+    const existing = new Set((await this.db.all<ExternalResult>("external")).map((r) => r.extId));
+    const fresh = results.filter((r) => !existing.has(r.extId));
+    await this.db.addMany("external", fresh);
+    // Without keystroke data, the most a summary can do is set a speed prior.
+    if (this.learner.global.n < 500) {
+      const eng = results.filter((r) => r.language.startsWith("english") && r.wpm > 0);
+      const wpms = eng.map((r) => r.wpm).sort((a, b) => a - b);
+      if (wpms.length >= 5) {
+        const median = wpms[Math.floor(wpms.length / 2)];
+        this.learner.global.m = Math.log(12000 / median);
+        await this.db.set("learner", this.learner.toJSON());
+      }
+    }
+    return fresh.length;
+  }
+}
