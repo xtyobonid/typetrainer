@@ -1,5 +1,6 @@
 import type { DailySnapshot, Learner, Target } from "../model/learner";
 import type { Policy } from "../policy/policy";
+import { aiExperimentReadout } from "./experiment";
 import {
   graduatedSince,
   itemExperiment,
@@ -24,6 +25,8 @@ export interface AiSettings {
   registers: string[];
   /** programming languages for code passages */
   languages: string;
+  /** alternate AI-on / AI-off weeks to measure whether AI passages help */
+  experiment: boolean;
 }
 
 export const DEFAULT_AI: AiSettings = {
@@ -35,6 +38,7 @@ export const DEFAULT_AI: AiSettings = {
   practiceText: true,
   registers: ["chat", "email", "code"],
   languages: "TypeScript, Python",
+  experiment: true,
 };
 
 /** Hard cap on API calls per day (notes + passages), whatever else happens. */
@@ -94,6 +98,7 @@ export function buildDigest(d: DigestInput) {
     noLongerWeak: week ? graduatedSince(l, week, d.freq, p).map((x) => show(x.gram)) : [],
     reviewQueueWords: queue,
     targetingExperiment: experiment,
+    aiPassageExperiment: aiExperimentReadout(d.benches).verdict,
     policy: { id: d.policy.id, note: d.policy.note },
   };
 }

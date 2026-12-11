@@ -224,6 +224,8 @@ export interface BenchPoint {
   pausesPer100: number;
   /** share of keystrokes pressed before the previous key was released (v0.6+) */
   rollover?: number;
+  /** AI experiment arm of the week (v0.7+) */
+  aiArm?: "on" | "off";
 }
 
 export function benchPoints(rounds: RoundRecord[]): BenchPoint[] {
@@ -236,6 +238,7 @@ export function benchPoints(rounds: RoundRecord[]): BenchPoint[] {
       acc: r.summary.acc,
       pausesPer100: (100 * (r.metrics?.pauses500 ?? 0)) / Math.max(1, r.summary.wordsTyped),
       ...(r.metrics?.rolloverRate !== undefined ? { rollover: r.metrics.rolloverRate } : {}),
+      ...(r.aiArm ? { aiArm: r.aiArm } : {}),
     }));
 }
 

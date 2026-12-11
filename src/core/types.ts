@@ -25,6 +25,8 @@ export interface RoundSpec {
   indent?: number[];
   /** Engine behaviour the round is typed with; absent = "skip" (pre-v0.4 rounds). */
   spaceMode?: "skip" | "strict";
+  /** AI experiment arm of the week this round was typed in (absent = experiment not running) */
+  aiArm?: "on" | "off";
 }
 
 export interface RoundSummary {

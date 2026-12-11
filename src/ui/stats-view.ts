@@ -4,6 +4,7 @@ import { buildReport, benchmarks, dailySummary, slowWords, transferWeekly } from
 import { localDate, type RoundRecord } from "../core/types";
 import { autoBackup, buildDump, readBackupFile, type BackupInfo } from "../io/backup";
 import { MAX_CALLS_PER_DAY } from "../coach/ai";
+import { aiExperimentReadout } from "../coach/experiment";
 import { REGISTERS } from "../gen/ai-text";
 import { parseMonkeytypeCsv, type ExternalResult } from "../io/monkeytype";
 import { validateParams } from "../policy/policy";
@@ -101,11 +102,22 @@ export async function renderStats(root: HTMLElement, app: App): Promise<void> {
   const aiG = group((r) => r.sources[0] === "ai");
   const corpusG = group((r) => r.sources[0] !== "ai");
   const fmtG = (g: ReturnType<typeof group>) => (g.n ? `${g.n} rounds · ${g.wpm.toFixed(0)} wpm · ${(g.acc * 100).toFixed(1)}% · ${g.pauses.toFixed(1)} pauses/100w` : "none yet");
+  const aiExp = aiExperimentReadout(app.benches);
+  const arm = app.aiArmToday;
   const aiReadout = h(
     "div",
     {},
     h("table", {}, h("tr", {}, h("th", {}, "AI-written prose/code"), h("td", {}, fmtG(aiG))), h("tr", {}, h("th", {}, "corpus prose/code"), h("td", {}, fmtG(corpusG)))),
     h("p", { class: "sub" }, "Descriptive only: the texts differ in difficulty, so in-round speed cannot show which kind trains you better. That question is answered by benchmarks over weeks, not by this table."),
+    h("h3", {}, "experiment · AI weeks vs non-AI weeks"),
+    h(
+      "p",
+      { class: "sub" },
+      arm
+        ? `This week is ${arm === "on" ? "an AI week (AI passages in some prose/code rounds)" : "a non-AI week (corpus text only)"}. Weeks are assigned by a fixed coin flip; the outcome is how much your benchmarks rise within each week.`
+        : "Not running (needs an AI key, practice passages enabled, and the experiment setting on).",
+    ),
+    h("p", { class: "sub" }, aiExp.verdict),
   );
 
   // --- practice volume & speed
@@ -404,6 +416,7 @@ export async function renderStats(root: HTMLElement, app: App): Promise<void> {
       practiceText: ai.practiceText,
       registers: Object.keys(REGISTERS).filter((r) => regs.has(r)),
       languages: languages.value.trim(),
+      experiment: ai.experiment,
     });
     say("AI settings saved");
     void renderStats(root, app);
@@ -427,6 +440,7 @@ export async function renderStats(root: HTMLElement, app: App): Promise<void> {
     h("div", { class: "checks" }, chk("write a short coach note each day (after benchmarks)", ai.daily, (v) => (ai.daily = v)), chk("write practice passages in these registers:", ai.practiceText, (v) => (ai.practiceText = v))),
     h("div", { class: "row regs" }, ...regChecks),
     h("div", { class: "form" }, languages),
+    h("div", { class: "checks" }, chk("experiment: alternate AI-passage weeks and non-AI weeks to measure whether they help", ai.experiment, (v) => (ai.experiment = v))),
     h("p", { class: "sub" }, poolInfo),
     app.aiTextError ? h("p", { class: "sub" }, `last passage error: ${app.aiTextError}`) : "",
     h("div", { class: "row" }, aiSave),

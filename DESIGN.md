@@ -342,7 +342,12 @@ Done:
   labelled as non-causal.
 
 Next:
-- [ ] Day-level randomisation of AI passages (on/off days), so that benchmarks can test whether
-  AI-written text in your own styles transfers better than corpus text. One person gives low
-  statistical power; the readout will state the uncertainty.
+- [x] v0.7: the AI-passage experiment. **Each calendar week** (Monday to Sunday) is assigned
+  AI-on or AI-off by a fixed hash. On AI-off weeks no passages are generated or served. The outcome
+  is each week's *within-week* benchmark slope. The readout compares the mean slope in each arm,
+  with a ±2 SE interval, and gives no verdict until both arms have 4 weeks with at least 3
+  benchmark days.
+  - The unit is the week rather than the day because skill gains accumulate and carry over across
+    days; alternating day by day would mostly measure noise.
+  - Analysis is intention-to-treat: an AI week where the API failed still counts as AI-on.
 - [ ] Rotation of the held-out set.

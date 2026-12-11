@@ -1,4 +1,5 @@
 import { buildDigest, callLlm, DEFAULT_AI, MAX_CALLS_PER_DAY, writeCoachNote, type AiSettings, type CoachNote } from "./coach/ai";
+import { aiArm } from "./coach/experiment";
 import { benchPoints, CardScheduler, initialCardState, type BenchPoint, type Card, type CardState } from "./coach/insights";
 import { analyze } from "./core/analysis";
 import { DB } from "./core/db";
@@ -212,22 +213,32 @@ export class App {
     }, delayMs);
   }
 
+  /** Arm of the AI experiment this week, or undefined when the experiment isn't running. */
+  get aiArmToday(): "on" | "off" | undefined {
+    return this.aiReady && this.ai.practiceText && this.ai.experiment ? aiArm(localDate()) : undefined;
+  }
+
   /** The active policy with the user's content preferences applied (e.g. fewer or no code rounds). */
   private effectivePolicy(): Policy {
     const share = CODE_SHARE[this.ui.codeRounds] ?? 1;
-    if (share === 1) return this.policy;
-    const kw = this.policy.params.kindWeights;
-    return { ...this.policy, params: { ...this.policy.params, kindWeights: { ...kw, code: kw.code * share } } };
+    const aiOff = this.aiArmToday === "off";
+    if (share === 1 && !aiOff) return this.policy;
+    const p = this.policy.params;
+    return {
+      ...this.policy,
+      params: { ...p, kindWeights: { ...p.kindWeights, code: p.kindWeights.code * share }, aiShare: aiOff ? 0 : p.aiShare },
+    };
   }
 
   nextSpec(): RoundSpec {
     this.rollDay();
-    const mode = this.ui.spaceMode;
+    const arm = this.aiArmToday;
+    const extra = { spaceMode: this.ui.spaceMode, ...(arm ? { aiArm: arm } : {}) };
     if (this.practiceToday >= WARMUP_ROUNDS) {
-      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date), spaceMode: mode };
-      if (!this.assess.done.includes("assess-prose")) return { ...this.generator.assessProse(this.assess.date), spaceMode: mode };
+      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date), ...extra };
+      if (!this.assess.done.includes("assess-prose")) return { ...this.generator.assessProse(this.assess.date), ...extra };
     }
-    return { ...this.generator.practice(this.effectivePolicy()), spaceMode: mode };
+    return { ...this.generator.practice(this.effectivePolicy()), ...extra };
   }
 
   /** Persist a finished (or skipped) round, fold it into the model, maybe pick a card. */
@@ -340,6 +351,7 @@ export class App {
     // Don't ask for code passages when code rounds are switched off.
     const registers = this.ui.codeRounds === "off" ? a.registers.filter((r) => r !== "code") : a.registers;
     if (!this.aiReady || !a.practiceText || !registers.length || this.aiTextBusy) return;
+    if (this.aiArmToday === "off") return; // non-AI week of the experiment: no passages needed
     const usable = this.aiPool.filter((p) => this.ui.codeRounds !== "off" || p.kind !== "code");
     if (usable.length >= 4 || Date.now() - this.lastBatchAt < 15 * 60_000) return;
     if (!this.takeCall()) return;
