@@ -62,7 +62,7 @@ export interface RoundRecord extends RoundSpec {
   appVersion: string;
 }
 
-export const APP_VERSION = "0.7.1";
+export const APP_VERSION = "0.7.2";
 
 export function localDate(ts = Date.now()): string {
   const d = new Date(ts);
