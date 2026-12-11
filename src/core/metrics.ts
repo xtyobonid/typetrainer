@@ -1,5 +1,36 @@
 import type { Analysis } from "./analysis";
 
+/** One clean word: [zipf rounded to 0.5, length, ms per keystroke, 1 if typed for the first time]. */
+export type WordSample = [number, number, number, 0 | 1];
+
+/**
+ * Unfamiliar-word penalty, matched on word frequency and length. Words typed
+ * for the first time are mostly rarer and longer than familiar ones, which
+ * makes them slower regardless of familiarity; comparing them only within
+ * the same (frequency band, length) stratum removes that confound.
+ * Returns the mean log-ratio as a relative penalty (0.1 = novel words 10% slower).
+ */
+export function matchedPenalty(samples: WordSample[]): { penalty: number; matched: number } | null {
+  const strata = new Map<string, { n: number[]; f: number[] }>();
+  for (const [z, len, ms, novel] of samples) {
+    if (!(ms > 0)) continue;
+    const key = `${z}|${Math.min(len, 10)}`;
+    const s = strata.get(key) ?? { n: [], f: [] };
+    (novel ? s.n : s.f).push(Math.log(ms));
+    strata.set(key, s);
+  }
+  let num = 0;
+  let den = 0;
+  for (const { n, f } of strata.values()) {
+    if (!n.length || !f.length) continue;
+    const w = Math.min(n.length, f.length);
+    const diff = n.reduce((a, x) => a + x, 0) / n.length - f.reduce((a, x) => a + x, 0) / f.length;
+    num += w * diff;
+    den += w;
+  }
+  return den > 0 ? { penalty: Math.exp(num / den) - 1, matched: den } : null;
+}
+
 function quantile(xs: number[], q: number): number {
   if (!xs.length) return NaN;
   const s = [...xs].sort((a, b) => a - b);

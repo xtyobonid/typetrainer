@@ -57,6 +57,8 @@ export interface RoundRecord extends RoundSpec {
   summary: RoundSummary;
   /** Derived measurements frozen at record time (novel-word speed, pauses, ...). */
   metrics: Record<string, number>;
+  /** practice word rounds: clean word timings for the matched unfamiliar-word penalty (v0.7.2+) */
+  wordSamples?: [number, number, number, 0 | 1][];
   appVersion: string;
 }
 

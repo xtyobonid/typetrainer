@@ -144,7 +144,7 @@ export async function renderStats(root: HTMLElement, app: App): Promise<void> {
   // --- transfer
   const tw = transferWeekly(rounds);
   const transfer = tw.length
-    ? h("p", { class: "sub" }, `Unfamiliar-word penalty (novel vs familiar words, ms/key): ` + tw.slice(-6).map((w) => `${w.weekStart}: ${w.penaltyPct > 0 ? "+" : ""}${w.penaltyPct}%`).join(" · "))
+    ? h("p", { class: "sub" }, `Unfamiliar-word penalty (first-time words vs words you've typed before, same frequency and length; lower is better): ` + tw.slice(-6).map((w) => `${w.weekStart}: ${w.penaltyPct > 0 ? "+" : ""}${w.penaltyPct}%${w.matched ? "" : "*"}`).join(" · ") + (tw.some((w) => !w.matched) ? "  (* older, unmatched estimate)" : ""))
     : h("p", { class: "sub" }, "Unfamiliar-word penalty: needs a few days of data.");
 
   // --- focus

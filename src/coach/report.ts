@@ -1,4 +1,5 @@
 import type { App } from "../app";
+import { matchedPenalty, type WordSample } from "../core/metrics";
 import type { RoundRecord } from "../core/types";
 import { MODEL_VERSION, type Learner, type Target } from "../model/learner";
 import { BOUNDS, DEFAULT_PARAMS, isControlGram } from "../policy/policy";
@@ -48,26 +49,33 @@ export function benchmarks(rounds: RoundRecord[]) {
     }));
 }
 
-/** Weekly unfamiliar-word penalty: novel / familiar ms-per-key on practice word rounds. */
+/**
+ * Weekly unfamiliar-word penalty on practice word rounds. Uses the estimate
+ * matched on word frequency and length when per-word samples exist (v0.7.2+);
+ * otherwise the raw novel/familiar ratio, which overstates the penalty because
+ * novel words are also rarer and longer.
+ */
 export function transferWeekly(rounds: RoundRecord[]) {
-  const by = new Map<number, { n: number[]; f: number[] }>();
+  const by = new Map<number, { n: number[]; f: number[]; samples: WordSample[] }>();
   for (const r of rounds) {
     if (r.purpose !== "practice" || r.kind !== "words") continue;
     const wk = Math.floor(r.ts / (7 * DAY));
-    const b = by.get(wk) ?? { n: [], f: [] };
+    const b = by.get(wk) ?? { n: [], f: [], samples: [] };
     if (r.metrics?.novelMsPerKey) b.n.push(r.metrics.novelMsPerKey);
     if (r.metrics?.familiarMsPerKey) b.f.push(r.metrics.familiarMsPerKey);
+    if (r.wordSamples) b.samples.push(...r.wordSamples);
     by.set(wk, b);
   }
   return [...by.entries()]
     .sort(([a], [b]) => a - b)
-    .filter(([, b]) => b.n.length && b.f.length)
-    .map(([wk, b]) => ({
-      weekStart: new Date(wk * 7 * DAY).toISOString().slice(0, 10),
-      novelMsPerKey: r1(mean(b.n)!),
-      familiarMsPerKey: r1(mean(b.f)!),
-      penaltyPct: r1((mean(b.n)! / mean(b.f)! - 1) * 100),
-    }));
+    .map(([wk, b]) => {
+      const m = matchedPenalty(b.samples);
+      const weekStart = new Date(wk * 7 * DAY).toISOString().slice(0, 10);
+      if (m && m.matched >= 20) return { weekStart, penaltyPct: r1(m.penalty * 100), matched: true, words: m.matched };
+      if (!b.n.length || !b.f.length) return null;
+      return { weekStart, penaltyPct: r1((mean(b.n)! / mean(b.f)! - 1) * 100), matched: false, words: 0 };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
 }
 
 function describeTargets(ts: Target[]) {

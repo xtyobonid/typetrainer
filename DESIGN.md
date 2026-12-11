@@ -379,4 +379,21 @@ Next:
     held-out split.
   - **Empty data:** an empty corpus or word list no longer crashes the app.
   - Model v5 rebuilds automatically from the raw log.
-- [ ] Rotation of the held-out set.
+- [x] v0.7.2:
+  - **Matched unfamiliar-word penalty.** First-time words are compared with familiar words of the
+    same frequency band and length. The raw comparison was confounded, because first-time words
+    are mostly rarer and longer; on synthetic data with no real novelty effect it invented a
+    penalty of more than 30%.
+  - **Monkeytype speed estimate.** It is now kept as pseudo-observations, so it survives rebuilds
+    and isn't overwritten by the first keystroke.
+  - **Held-out rotation (benchmark definition A2).**
+    - Each benchmark word slot keeps its frequency band and picks the least-seen word within it.
+      "Seen" counts both earlier benchmarks and exposure in prose.
+    - On the real vocabulary over 120 days, repeated words drop from 46% to 36%, while the mean
+      Zipf frequency stays the same (3.661 vs 3.653).
+    - The remaining repeats are the common held-out words; they can't be avoided without making
+      the benchmark harder.
+    - Rotating without bands was rejected: it drifted toward rarer words (Zipf −0.24), which would
+      have produced a fake decline.
+    - The switch from A1 changes word selection but not the difficulty distribution, so the
+      benchmark trend stays comparable.

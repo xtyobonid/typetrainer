@@ -106,7 +106,18 @@ export class Learner {
   version = MODEL_VERSION;
   lastRoundId = 0;
   /** b = mean ln(IKI) over the first 2000 transitions ("when you started") */
-  global = { n: 0, m: Math.log(150), a: 0, e: 0.05, b: 0, o: 0, on: 0, ob: 0, dwell: 0, dn: 0 };
+  /** pn = pseudo-observations behind the starting speed estimate (e.g. from a Monkeytype import) */
+  global = { n: 0, m: Math.log(150), a: 0, e: 0.05, b: 0, o: 0, on: 0, ob: 0, dwell: 0, dn: 0, pn: 0 };
+
+  /**
+   * Starting speed estimate from outside data (WPM). Counts as `weight` pseudo
+   * keystrokes, so the first real keystrokes refine it instead of replacing it.
+   */
+  applySpeedPrior(wpm: number, weight = 300): void {
+    if (!(wpm > 0) || this.global.n > 0) return;
+    this.global.m = Math.log(12000 / wpm);
+    this.global.pn = weight;
+  }
   totals = { rounds: 0, words: 0, keys: 0, ms: 0 };
   chars = new Map<string, Stat>();
   bigrams = new Map<string, Stat>();
@@ -154,7 +165,7 @@ export class Learner {
     for (const t of an.transitions) {
       const x = Math.log(t.iki);
       this.global.n++;
-      this.global.m = ewma(this.global.m, x, this.global.n, 0.002);
+      this.global.m = ewma(this.global.m, x, this.global.n + (this.global.pn ?? 0), 0.002);
       if (this.global.n <= 2000) this.global.b += (x - this.global.b) / this.global.n;
       for (const [map, key] of [
         [this.chars, t.ch],

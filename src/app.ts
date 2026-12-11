@@ -3,7 +3,7 @@ import { aiArm } from "./coach/experiment";
 import { benchPoints, CardScheduler, initialCardState, type BenchPoint, type Card, type CardState } from "./coach/insights";
 import { analyze, type Analysis } from "./core/analysis";
 import { DB } from "./core/db";
-import { computeMetrics } from "./core/metrics";
+import { computeMetrics, type WordSample } from "./core/metrics";
 import { APP_VERSION, localDate, type KeyEvent, type Purpose, type RoundRecord, type RoundSpec } from "./core/types";
 import { buildPassagePrompt, parsePassages, pickPassage, type Passage } from "./gen/ai-text";
 import { ASSESSMENT, Generator, type Corpus } from "./gen/generator";
@@ -54,6 +54,11 @@ export class App {
   corpus!: Corpus;
   snapshots: DailySnapshot[] = [];
   benches: BenchPoint[] = [];
+  /** how often each held-out word already appeared in a words benchmark */
+  benchSeen = new Map<string, number>();
+  private countBenchWords(r: { purpose: string; words: string[] }): void {
+    if (r.purpose === "assess-words") for (const w of r.words) this.benchSeen.set(w, (this.benchSeen.get(w) ?? 0) + 1);
+  }
   ui: UiSettings = { ...DEFAULT_UI };
   ai: AiSettings = { ...DEFAULT_AI };
   coachNote: CoachNote | null = null;
@@ -124,6 +129,7 @@ export class App {
     app.msToday = todays.reduce((a, r) => a + r.summary.durationMs, 0);
     const benchRounds = [...(await db.roundsByPurpose("assess-words")), ...(await db.roundsByPurpose("assess-prose"))];
     app.benches = benchPoints(benchRounds.sort((a, b) => a.ts - b.ts));
+    for (const r of benchRounds) app.countBenchWords(r);
     app.backupIfDue();
     app.maybeRefillPool();
     return app;
@@ -175,6 +181,8 @@ export class App {
     const keepSnaps = this.snapshots;
     this.learner = new Learner();
     this.learner.vocabSig = this.vocab.signature;
+    const prior = await this.externalPrior();
+    if (prior) this.learner.applySpeedPrior(prior);
     onProgress(`rebuilding model from ${all.length} rounds`);
     const full = until === Infinity;
     if (full) {
@@ -256,7 +264,7 @@ export class App {
     // Benchmarks always use the same engine rules, so changing the setting never breaks the trend.
     const bench = { ...extra, spaceMode: ASSESSMENT.spaceMode };
     if (this.practiceToday >= WARMUP_ROUNDS) {
-      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date), ...bench };
+      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date, (w) => (this.benchSeen.get(w) ?? 0) + (this.learner.exposed.get(w) ?? 0)), ...bench };
       if (!this.assess.done.includes("assess-prose")) {
         if (this.corpus.heldout.length) return { ...this.generator.assessProse(this.assess.date), ...bench };
         this.assess.done.push("assess-prose"); // no held-out prose available: skip rather than leak training text
@@ -265,6 +273,17 @@ export class App {
     let spec = this.generator.practice(this.effectivePolicy());
     if (!spec.words.length) spec = this.generator.wordsRound(this.effectivePolicy(), []);
     return { ...spec, ...extra };
+  }
+
+  /** Clean vocabulary words of a round, tagged with frequency, length and novelty (before folding). */
+  private wordSamples(an: Analysis): WordSample[] {
+    const out: WordSample[] = [];
+    for (const w of an.words) {
+      const r = this.vocab.rank.get(w.word);
+      if (w.msPerKey === null || r === undefined || w.word.length < 3) continue;
+      out.push([Math.round(this.vocab.zipf[r] * 2) / 2, w.word.length, Math.round(w.msPerKey * 10) / 10, this.learner.words.has(w.word) ? 0 : 1]);
+    }
+    return out;
   }
 
   /** Persist a finished (or skipped) round, fold it into the model, maybe pick a card. */
@@ -287,6 +306,8 @@ export class App {
     // Benchmarks: "novel" = held-out words never met in practice text, "familiar" = met in prose.
     const seen = spec.purpose === "assess-words" ? (w: string) => this.learner.exposed.has(w) : (w: string) => this.learner.words.has(w);
     const metrics = computeMetrics(an, seen);
+    const wordSamples =
+      spec.purpose === "practice" && spec.kind === "words" ? this.wordSamples(an) : undefined;
     const record: RoundRecord = {
       ...spec,
       ts: ts - Math.round(an.summary.durationMs),
@@ -296,6 +317,7 @@ export class App {
       aborted,
       summary: an.summary,
       metrics,
+      ...(wordSamples?.length ? { wordSamples } : {}),
       appVersion: APP_VERSION,
     };
     const before = { ...this.learner.totals };
@@ -306,6 +328,7 @@ export class App {
     if (spec.purpose === "practice" && !aborted) this.practiceToday++;
     this.msToday += an.summary.durationMs;
     if (spec.purpose !== "practice" && !aborted) this.benches.push(...benchPoints([record]));
+    this.countBenchWords(record);
 
     let card: Card | null = null;
     if (this.ui.cards) {
@@ -500,16 +523,18 @@ export class App {
     const existing = new Set((await this.db.all<ExternalResult>("external")).map((r) => r.extId));
     const fresh = results.filter((r) => !existing.has(r.extId));
     await this.db.addMany("external", fresh);
-    // Without keystroke data, the most a summary can do is set a speed prior.
-    if (this.learner.global.n < 500) {
-      const eng = results.filter((r) => r.language.startsWith("english") && r.wpm > 0);
-      const wpms = eng.map((r) => r.wpm).sort((a, b) => a - b);
-      if (wpms.length >= 5) {
-        const median = wpms[Math.floor(wpms.length / 2)];
-        this.learner.global.m = Math.log(12000 / median);
-        // persisted with the next round (writing here could race the round write chain)
-      }
-    }
+    // Without keystroke data, the most a summary can do is set a starting speed estimate.
+    // It is stored with the import, so rebuilding the model re-applies it.
+    const prior = await this.externalPrior();
+    if (prior) this.learner.applySpeedPrior(prior); // persisted with the next round
     return fresh.length;
+  }
+
+  /** Median English WPM of imported Monkeytype results (null if fewer than 5). */
+  private async externalPrior(): Promise<number | null> {
+    const eng = (await this.db.all<ExternalResult>("external")).filter((r) => r.language?.startsWith("english") && r.wpm > 0);
+    if (eng.length < 5) return null;
+    const wpms = eng.map((r) => r.wpm).sort((a, b) => a - b);
+    return wpms[Math.floor(wpms.length / 2)];
   }
 }

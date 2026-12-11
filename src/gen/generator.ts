@@ -14,8 +14,10 @@ export interface Corpus {
 
 /** Fixed benchmark definitions. Never policy-controlled, so results stay comparable. */
 export const ASSESSMENT = {
-  version: "A1",
+  /** A2: least-seen selection within the same frequency band (rotates the held-out pool) */
+  version: "A2",
   words: 40,
+  candidates: 12,
   alpha: 0.4,
   proseChars: 260,
   /** engine rules for benchmarks, independent of the user's setting */
@@ -264,11 +266,33 @@ export class Generator {
     };
   }
 
-  assessWords(date: string): RoundSpec {
+  /**
+   * `seen(w)` = how often the word was already met (earlier benchmarks + prose
+   * practice). Each slot draws a few candidates from the same frequency-weighted
+   * sampler and keeps the least-seen one, so the pool rotates through fresh
+   * words while the difficulty distribution stays the same.
+   */
+  assessWords(date: string, seen: (w: string) => number = () => 0): RoundSpec {
     const rng = seeded(hashString(`${ASSESSMENT.version}:words:${date}`));
     const s = this.vocab.sampler(ASSESSMENT.alpha, "heldout");
     const used = new Set<string>();
-    for (let tries = 0; used.size < ASSESSMENT.words && tries < 5000; tries++) used.add(this.vocab.words[s.sample(rng)]);
+    for (let tries = 0; used.size < ASSESSMENT.words && tries < 5000; tries++) {
+      // The first draw fixes the difficulty (frequency band); alternatives must be in the
+      // same band, otherwise rotation would drift toward rarer words and fake a decline.
+      const first = s.sample(rng);
+      const band = Math.round(this.vocab.zipf[first] * 2);
+      let best = "";
+      let bestSeen = Infinity;
+      for (let c = 0; c < ASSESSMENT.candidates; c++) {
+        const j = c === 0 ? first : s.sample(rng);
+        if (Math.round(this.vocab.zipf[j] * 2) !== band) continue;
+        const w = this.vocab.words[j];
+        if (used.has(w)) continue;
+        const k = seen(w);
+        if (k < bestSeen) [best, bestSeen] = [w, k];
+      }
+      if (best) used.add(best);
+    }
     const words = [...used];
     return {
       kind: "words",
