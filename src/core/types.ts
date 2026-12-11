@@ -27,6 +27,8 @@ export interface RoundSpec {
   spaceMode?: "skip" | "strict";
   /** AI experiment arm of the week this round was typed in (absent = experiment not running) */
   aiArm?: "on" | "off";
+  /** benchmarks: the day they were generated for */
+  forDate?: string;
 }
 
 export interface RoundSummary {
@@ -58,7 +60,7 @@ export interface RoundRecord extends RoundSpec {
   appVersion: string;
 }
 
-export const APP_VERSION = "0.1.0";
+export const APP_VERSION = "0.7.1";
 
 export function localDate(ts = Date.now()): string {
   const d = new Date(ts);

@@ -16,6 +16,7 @@ const LABEL: Record<string, string> = {
 
 function status(rec: RoundRecord | null, app: App): void {
   const el = $("status");
+  if (el.classList.contains("error")) return; // keep a storage warning visible
   const today = `today ${app.roundsToday} · ${(app.msToday / 60000).toFixed(1)} min`;
   if (!rec) {
     el.textContent = today;
@@ -71,6 +72,11 @@ async function main(): Promise<void> {
   }
   loading.remove();
   if (import.meta.env.DEV) (window as unknown as { __app: App }).__app = app; // debugging aid
+  app.onPersistError = (m) => {
+    const el = $("status");
+    el.textContent = `⚠ could not save to browser storage (${m}). Export your data from the progress page.`;
+    el.classList.add("error");
+  };
 
   const statsEl = $("stats");
   let statsOpen = false;
@@ -92,7 +98,7 @@ async function main(): Promise<void> {
       next();
     },
     onSkip(spec: RoundSpec, events: KeyEvent[], ups: number[]) {
-      if (events.length) app.record(spec, events, true, ups);
+      app.record(spec, events, true, ups); // also marks a skipped benchmark as done, even untouched
       status(null, app);
       showCard(null);
       next();

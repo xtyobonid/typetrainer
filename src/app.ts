@@ -1,15 +1,15 @@
 import { buildDigest, callLlm, DEFAULT_AI, MAX_CALLS_PER_DAY, writeCoachNote, type AiSettings, type CoachNote } from "./coach/ai";
 import { aiArm } from "./coach/experiment";
 import { benchPoints, CardScheduler, initialCardState, type BenchPoint, type Card, type CardState } from "./coach/insights";
-import { analyze } from "./core/analysis";
+import { analyze, type Analysis } from "./core/analysis";
 import { DB } from "./core/db";
 import { computeMetrics } from "./core/metrics";
 import { APP_VERSION, localDate, type KeyEvent, type Purpose, type RoundRecord, type RoundSpec } from "./core/types";
 import { buildPassagePrompt, parsePassages, pickPassage, type Passage } from "./gen/ai-text";
-import { Generator, type Corpus } from "./gen/generator";
+import { ASSESSMENT, Generator, type Corpus } from "./gen/generator";
 import { autoBackup } from "./io/backup";
 import type { ExternalResult } from "./io/monkeytype";
-import { Learner, type DailySnapshot } from "./model/learner";
+import { Learner, type DailySnapshot, type UpdateEvents } from "./model/learner";
 import { Vocab } from "./model/vocab";
 import { DEFAULT_POLICY, makePolicy, validateParams, type Policy } from "./policy/policy";
 
@@ -105,7 +105,7 @@ export class App {
     // Learner: snapshot + replay of anything recorded after it (crash-safe).
     onProgress("loading model");
     app.snapshots = (await db.all<DailySnapshot>("snapshots")).sort((a, b) => a.date.localeCompare(b.date));
-    const snap = Learner.fromJSON(await db.get("learner"));
+    const snap = Learner.fromJSON(await db.get("learner"), app.vocab.signature);
     if (snap) {
       app.learner = snap;
       const rest = await db.roundsAfter(snap.lastRoundId);
@@ -115,10 +115,12 @@ export class App {
     }
 
     const today = localDate();
-    app.assess = (await db.get<AssessState>("assess")) ?? { date: today, done: [] };
+    const assess = await db.get<AssessState>("assess");
+    // A stale record from a previous day must not reset today's counters later.
+    app.assess = assess && assess.date === today ? assess : { date: today, done: [] };
     const todays = await db.roundsByDate(today);
     app.roundsToday = todays.length;
-    app.practiceToday = todays.filter((r) => r.purpose === "practice").length;
+    app.practiceToday = todays.filter((r) => r.purpose === "practice" && !r.aborted).length;
     app.msToday = todays.reduce((a, r) => a + r.summary.durationMs, 0);
     const benchRounds = [...(await db.roundsByPurpose("assess-words")), ...(await db.roundsByPurpose("assess-prose"))];
     app.benches = benchPoints(benchRounds.sort((a, b) => a.ts - b.ts));
@@ -136,12 +138,28 @@ export class App {
     sink.push(s);
   }
 
+  private analyzeRound(r: RoundSpec & { events: KeyEvent[]; ups?: number[] }): Analysis {
+    return analyze(r.words, r.events, this.learner.hesitationMs(this.policy.params.hesitationFactor), {
+      seps: r.seps,
+      mode: r.spaceMode ?? "skip",
+      ups: r.ups,
+    });
+  }
+
+  /** Fold one analysed round into the model. Shared by live recording and replay so both agree. */
+  private fold(an: Analysis, purpose: Purpose, ts: number): UpdateEvents {
+    const events = this.learner.update(an, ts, (w) => this.trackWord(w));
+    if (purpose === "practice") {
+      this.learner.expose(an.words.filter((x) => x.typed !== "" && this.vocab.isHeldOut(x.word)).map((x) => x.word));
+    }
+    return events;
+  }
+
   private async replay(rounds: RoundRecord[], snapshots: boolean): Promise<void> {
     const fresh: DailySnapshot[] = [];
     for (const r of [...rounds].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))) {
       if (snapshots) this.snapshotIfNewDay(r.date, fresh);
-      const an = analyze(r.words, r.events, this.learner.hesitationMs(3), { seps: r.seps, mode: r.spaceMode ?? "skip", ups: r.ups });
-      this.learner.update(an, r.ts + r.summary.durationMs, (w) => this.trackWord(w));
+      this.fold(this.analyzeRound(r), r.purpose, r.ts + r.summary.durationMs);
       this.learner.lastRoundId = Math.max(this.learner.lastRoundId, r.id ?? 0);
     }
     if (fresh.length) await this.db.putMany("snapshots", fresh);
@@ -156,6 +174,7 @@ export class App {
     const keep = this.learner;
     const keepSnaps = this.snapshots;
     this.learner = new Learner();
+    this.learner.vocabSig = this.vocab.signature;
     onProgress(`rebuilding model from ${all.length} rounds`);
     const full = until === Infinity;
     if (full) {
@@ -234,17 +253,26 @@ export class App {
     this.rollDay();
     const arm = this.aiArmToday;
     const extra = { spaceMode: this.ui.spaceMode, ...(arm ? { aiArm: arm } : {}) };
+    // Benchmarks always use the same engine rules, so changing the setting never breaks the trend.
+    const bench = { ...extra, spaceMode: ASSESSMENT.spaceMode };
     if (this.practiceToday >= WARMUP_ROUNDS) {
-      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date), ...extra };
-      if (!this.assess.done.includes("assess-prose")) return { ...this.generator.assessProse(this.assess.date), ...extra };
+      if (!this.assess.done.includes("assess-words")) return { ...this.generator.assessWords(this.assess.date), ...bench };
+      if (!this.assess.done.includes("assess-prose")) {
+        if (this.corpus.heldout.length) return { ...this.generator.assessProse(this.assess.date), ...bench };
+        this.assess.done.push("assess-prose"); // no held-out prose available: skip rather than leak training text
+      }
     }
-    return { ...this.generator.practice(this.effectivePolicy()), ...extra };
+    let spec = this.generator.practice(this.effectivePolicy());
+    if (!spec.words.length) spec = this.generator.wordsRound(this.effectivePolicy(), []);
+    return { ...spec, ...extra };
   }
 
   /** Persist a finished (or skipped) round, fold it into the model, maybe pick a card. */
   record(spec: RoundSpec, events: KeyEvent[], aborted: boolean, ups?: number[]): RoundResult | null {
     this.rollDay();
-    if (spec.purpose !== "practice" && !this.assess.done.includes(spec.purpose)) {
+    // Only counts for the day it was generated for (a benchmark started before midnight
+    // must not use up the next day's benchmark).
+    if (spec.purpose !== "practice" && spec.forDate === this.assess.date && !this.assess.done.includes(spec.purpose)) {
       // A skipped benchmark is not retried today: it would otherwise block practice.
       this.assess.done.push(spec.purpose);
       const a = { ...this.assess, done: [...this.assess.done] };
@@ -255,12 +283,10 @@ export class App {
     const date = localDate();
     const newSnaps: DailySnapshot[] = [];
     this.snapshotIfNewDay(date, newSnaps);
-    const an = analyze(spec.words, events, this.learner.hesitationMs(this.policy.params.hesitationFactor), {
-      seps: spec.seps,
-      mode: spec.spaceMode ?? "skip",
-      ups,
-    });
-    const metrics = computeMetrics(an, (w) => this.learner.words.has(w));
+    const an = this.analyzeRound({ ...spec, events, ups });
+    // Benchmarks: "novel" = held-out words never met in practice text, "familiar" = met in prose.
+    const seen = spec.purpose === "assess-words" ? (w: string) => this.learner.exposed.has(w) : (w: string) => this.learner.words.has(w);
+    const metrics = computeMetrics(an, seen);
     const record: RoundRecord = {
       ...spec,
       ts: ts - Math.round(an.summary.durationMs),
@@ -273,9 +299,11 @@ export class App {
       appVersion: APP_VERSION,
     };
     const before = { ...this.learner.totals };
-    const upd = this.learner.update(an, ts, (w) => this.trackWord(w));
+    const upd = this.fold(an, spec.purpose, ts);
+    // Detached copy now: later rounds must not leak into this round's persisted model.
+    const model = this.learner.toJSON() as { lastRoundId: number };
     this.roundsToday++;
-    if (spec.purpose === "practice") this.practiceToday++;
+    if (spec.purpose === "practice" && !aborted) this.practiceToday++;
     this.msToday += an.summary.durationMs;
     if (spec.purpose !== "practice" && !aborted) this.benches.push(...benchPoints([record]));
 
@@ -306,7 +334,8 @@ export class App {
       const id = await this.db.addRound(record);
       record.id = id;
       this.learner.lastRoundId = Math.max(this.learner.lastRoundId, id);
-      await this.db.set("learner", this.learner.toJSON());
+      model.lastRoundId = id;
+      await this.db.set("learner", model);
       await this.db.set("cardState", cardState);
     });
     this.maybeWriteCoachNote();
@@ -438,9 +467,15 @@ export class App {
 
   /** Serialise writes so a slow write can never reorder or interleave with another. */
   enqueue(fn: () => Promise<void>): Promise<void> {
-    this.saveChain = this.saveChain.then(fn).catch((e) => console.error("persist failed", e));
+    this.saveChain = this.saveChain.then(fn).catch((e) => {
+      console.error("persist failed", e);
+      this.onPersistError?.(String((e as Error)?.message ?? e));
+    });
     return this.saveChain;
   }
+
+  /** Set by the UI to surface storage failures instead of losing data silently. */
+  onPersistError?: (message: string) => void;
 
   flush(): Promise<void> {
     return this.saveChain;
@@ -472,7 +507,7 @@ export class App {
       if (wpms.length >= 5) {
         const median = wpms[Math.floor(wpms.length / 2)];
         this.learner.global.m = Math.log(12000 / median);
-        await this.db.set("learner", this.learner.toJSON());
+        // persisted with the next round (writing here could race the round write chain)
       }
     }
     return fresh.length;

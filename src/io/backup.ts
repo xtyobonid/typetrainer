@@ -62,7 +62,11 @@ export async function autoBackup(db: DB, force = false): Promise<BackupInfo | nu
   if (!force && last?.date === today) return null;
   if ((await db.count("rounds")) === 0) return null;
   const body = await gzip(await dumpParts(db));
-  const r = await fetch(`/api/backup?date=${today}`, { method: "POST", body, headers: { "content-type": "application/gzip" } });
+  const r = await fetch(`/api/backup?date=${today}`, {
+    method: "POST",
+    body,
+    headers: { "content-type": "application/gzip", "x-typetrainer-backup": "1" },
+  });
   if (!r.ok) throw new Error(`backup endpoint ${r.status}`);
   const j = (await r.json()) as { file: string; bytes: number };
   const info: BackupInfo = { date: today, at: Date.now(), bytes: j.bytes, file: j.file };

@@ -350,4 +350,33 @@ Next:
   - The unit is the week rather than the day because skill gains accumulate and carry over across
     days; alternating day by day would mostly measure noise.
   - Analysis is intention-to-treat: an AI week where the API failed still counts as AI-on.
+- [x] v0.7.1: independent review of the core code. Fixes:
+  - **Word errors after going back:** going back to fix a previous word no longer marks the next,
+    untouched word as corrected. Before, this inflated word error rates and filled the review
+    queue.
+  - **Saved model vs stored rounds:** the saved model is now a detached copy, so it can never
+    contain rounds that are not stored yet (which risked double-counting after a crash). Storage
+    failures are shown in the status line.
+  - **Reload counters:** reloading no longer resets the warm-up and today counters.
+  - **Backup endpoint:** it now requires a same-origin request with a custom header, accepts
+    only today's date, and has a size cap.
+  - **AltGr layouts:** keys typed with AltGr (`@ { } [ ] \ | ~` on European layouts) are
+    accepted.
+  - **Benchmark rules:** benchmarks always run in strict-space mode, whatever the setting.
+  - **Held-out exposure:** held-out words met inside prose practice are now tracked. Benchmarks
+    report the pace on never-seen words as the strictest transfer measure.
+  - **Timing edge cases:**
+    - Ignored double spaces break the timing chain.
+    - Long pauses are excluded from round duration and word speed.
+    - The last two keystrokes of a round are excluded from rollover, which removes a downward
+      bias.
+    - Zero-duration words are rejected.
+  - **Aborted rounds:** the half-typed last word is no longer scheduled for review, and aborted
+    rounds don't count toward the warm-up.
+  - **Benchmark skips and midnight:** skipping a benchmark untouched marks it done; a benchmark
+    started before midnight doesn't use up the next day's.
+  - **Vocabulary changes:** they trigger a model rebuild, and the review queue re-checks the
+    held-out split.
+  - **Empty data:** an empty corpus or word list no longer crashes the app.
+  - Model v5 rebuilds automatically from the raw log.
 - [ ] Rotation of the held-out set.

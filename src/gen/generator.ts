@@ -18,6 +18,8 @@ export const ASSESSMENT = {
   words: 40,
   alpha: 0.4,
   proseChars: 260,
+  /** engine rules for benchmarks, independent of the user's setting */
+  spaceMode: "strict",
 } as const;
 
 const LOWER = /^[a-z ]+$/;
@@ -161,7 +163,11 @@ export class Generator {
     }
 
     // Review: words that were slow or wrong, re-presented on an expanding schedule.
-    for (const w of learner.dueWords(Date.now(), quota(p.mix.review))) add(w, "review");
+    // (Re-checked against the held-out split in case the vocabulary changed.)
+    for (const w of learner.dueWords(Date.now(), quota(p.mix.review) * 2)) {
+      if (out.filter((o) => o.s === "review").length >= quota(p.mix.review)) break;
+      if (!v.isHeldOut(w)) add(w, "review");
+    }
 
     // Explore: never-typed, less common words (direct exposure to the unfamiliar).
     const ne = quota(p.mix.explore);
@@ -271,13 +277,14 @@ export class Generator {
       sources: words.map(() => "heldout" as const),
       targets: [],
       policyId: ASSESSMENT.version,
+      forDate: date,
     };
   }
 
   assessProse(date: string): RoundSpec {
     const rng = seeded(hashString(`${ASSESSMENT.version}:prose:${date}`));
-    const list = this.corpus.heldout.length ? this.corpus.heldout : this.corpus.train;
-    const chosen = this.pickSentences(list, ASSESSMENT.proseChars, () => 1, rng, []);
+    const list = this.corpus.heldout; // never fall back to training text
+    const chosen = list.length ? this.pickSentences(list, ASSESSMENT.proseChars, () => 1, rng, []) : [];
     const words = chosen.map((i) => list[i]).join(" ").split(" ").filter(Boolean);
     return {
       kind: "prose",
@@ -286,6 +293,7 @@ export class Generator {
       sources: words.map(() => "heldout" as const),
       targets: [],
       policyId: ASSESSMENT.version,
+      forDate: date,
     };
   }
 }

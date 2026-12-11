@@ -46,6 +46,18 @@ export class Vocab {
     return this.words.length;
   }
 
+  /** Signature of the vocabulary (size + hash of the held-out split), stored with the model. */
+  get signature(): string {
+    let h = 0;
+    for (let i = 0; i < this.size; i += 97) h = (Math.imul(h, 31) + hashString(this.words[i]) + this.heldout[i]) >>> 0;
+    return `${this.size}:${h.toString(36)}`;
+  }
+
+  isHeldOut(word: string): boolean {
+    const r = this.rank.get(word);
+    return r !== undefined && this.heldout[r] === 1;
+  }
+
   /**
    * Sampler with p(word) ∝ 10^(alpha·zipf). alpha=1 reproduces natural text
    * frequency, alpha=0 is uniform over the list (the "450k problem").

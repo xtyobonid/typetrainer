@@ -170,9 +170,12 @@ export class TypingView {
       return;
     }
     let k: string | null = null;
-    if (e.key === "Backspace") k = e.ctrlKey || e.altKey ? CTRL_BACKSPACE : BACKSPACE;
-    else if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) k = "\n";
-    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) k = e.key;
+    // AltGr (reported as Ctrl+Alt on Windows) produces @ { } [ ] \ | ~ on many European layouts.
+    const altGr = e.getModifierState?.("AltGraph") ?? false;
+    const plain = (!e.ctrlKey && !e.metaKey && !e.altKey) || altGr;
+    if (e.key === "Backspace") k = (e.ctrlKey || e.altKey) && !altGr ? CTRL_BACKSPACE : BACKSPACE;
+    else if (e.key === "Enter" && plain && !e.shiftKey) k = "\n";
+    else if (e.key.length === 1 && plain) k = e.key;
     if (k === null) return;
     e.preventDefault();
     if (e.repeat && k !== BACKSPACE && k !== CTRL_BACKSPACE) return;

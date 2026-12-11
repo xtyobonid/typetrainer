@@ -8,12 +8,16 @@ import { Learner } from "../src/model/learner";
 
 describe("rollover", () => {
   // "abcd" at 100 ms per key; each key held 150 ms -> every next key overlaps the previous by 50 ms
-  const events: KeyEvent[] = [..."abcdefghijkl"].map((k, i) => [i * 100, k] as KeyEvent);
+  const events: KeyEvent[] = [..."abcdefghijklmnop"].map((k, i) => [i * 100, k] as KeyEvent);
   const ups = events.map(([t]) => t + 150);
 
   it("measures overlap and dwell per transition", () => {
-    const a = analyze(["abcdefghijkl"], events, 400, { ups });
-    expect(a.transitions.every((t) => t.overlap === 50)).toBe(true);
+    const a = analyze(["abcdefghijklmnop"], events, 400, { ups });
+    const known = a.transitions.filter((t) => t.overlap !== null);
+    // the round's last two keystrokes are excluded (their releases often arrive after the round ends)
+    expect(known).toHaveLength(a.transitions.length - 2);
+    expect(known.every((t) => t.overlap === 50)).toBe(true);
+    expect(a.dwells).toHaveLength(events.length - 2);
     expect(a.dwells.every((d) => d === 150)).toBe(true);
     const m = computeMetrics(a, () => false);
     expect(m.rolloverRate).toBe(1);
@@ -23,16 +27,16 @@ describe("rollover", () => {
 
   it("treats missing releases as unknown, not as 'no rollover'", () => {
     const partial = ups.map((u, i) => (i % 2 ? -1 : u - 120)); // released 30 ms after press: no overlap
-    const a = analyze(["abcdefghijkl"], events, 400, { ups: partial });
+    const a = analyze(["abcdefghijklmnop"], events, 400, { ups: partial });
     const known = a.transitions.filter((t) => t.overlap !== null);
-    expect(known.length).toBe(6); // transitions whose *previous* key (even index) has a release time
+    expect(known.length).toBe(7); // previous key (even index) has a release, minus the excluded final tail
     expect(known.every((t) => t.overlap! < 0)).toBe(true);
-    expect(analyze(["abcdefghijkl"], events).transitions.every((t) => t.overlap === null)).toBe(true);
+    expect(analyze(["abcdefghijklmnop"], events).transitions.every((t) => t.overlap === null)).toBe(true);
   });
 
   it("feeds per-sequence and global rollover into the model", () => {
     const l = new Learner();
-    for (let r = 0; r < 5; r++) l.update(analyze(["abcdefghijkl"], events, 400, { ups }), r);
+    for (let r = 0; r < 5; r++) l.update(analyze(["abcdefghijklmnop"], events, 400, { ups }), r);
     expect(l.global.o).toBeCloseTo(1);
     expect(l.bigrams.get("ab")!.o).toBeCloseTo(1);
     expect(l.global.dwell).toBeCloseTo(150);

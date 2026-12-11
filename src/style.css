@@ -52,6 +52,7 @@ nav a:hover { color: var(--text); }
   white-space: pre;
 }
 #status .last { color: var(--main); font-size: 1.1rem; }
+#status.error { color: var(--error); white-space: normal; }
 #status.pulse .last { animation: pulse 0.6s ease-out; }
 @keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }
 

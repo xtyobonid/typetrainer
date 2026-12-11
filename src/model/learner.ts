@@ -1,7 +1,7 @@
 import type { Analysis } from "../core/analysis";
 
 /** Bump when the derivation changes; the model is then rebuilt from the raw log. */
-export const MODEL_VERSION = 4;
+export const MODEL_VERSION = 5;
 
 /** Samples averaged into a sequence's frozen "when you started" baseline. */
 export const BASELINE_N = 20;
@@ -112,6 +112,15 @@ export class Learner {
   bigrams = new Map<string, Stat>();
   trigrams = new Map<string, Stat>();
   words = new Map<string, WordStat>();
+  /** times each held-out word was typed in practice text (e.g. inside a prose sentence) */
+  exposed = new Map<string, number>();
+  /** identifies the vocabulary the model was built with (rank/held-out split depend on it) */
+  vocabSig = "";
+
+  /** Record practice exposure of held-out words, so benchmarks can report truly unseen words. */
+  expose(words: Iterable<string>): void {
+    for (const w of words) this.exposed.set(w, (this.exposed.get(w) ?? 0) + 1);
+  }
 
   /** User's typical inter-key interval (geometric mean, recency-weighted). */
   get typicalIki(): number {
@@ -193,7 +202,8 @@ export class Learner {
     }
     const typical = this.typicalIki;
     for (const r of an.words) {
-      if (r.typed === "" || !trackWord(r.word)) continue;
+      // Skip the half-typed word an aborted round stopped on: it says nothing reliable.
+      if (r.typed === "" || !r.finished || !trackWord(r.word)) continue;
       let w = this.words.get(r.word);
       if (!w) {
         w = { n: 0, m: 0, a: 0, e: 0, i: 0, ni: 0, first: ts, last: ts, due: 0, ivl: 0, f: 0, r: 0 };
@@ -320,9 +330,11 @@ export class Learner {
     return { date, global: { m: this.global.m, e: this.global.e, n: this.global.n, o: this.global.on >= 100 ? this.global.o : undefined }, totals: { ...this.totals }, grams };
   }
 
+  /** Detached, deep copy suitable for persisting while the live model keeps changing. */
   toJSON(): unknown {
-    return {
+    return structuredClone({
       version: this.version,
+      vocabSig: this.vocabSig,
       lastRoundId: this.lastRoundId,
       global: this.global,
       totals: this.totals,
@@ -330,13 +342,16 @@ export class Learner {
       bigrams: [...this.bigrams],
       trigrams: [...this.trigrams],
       words: [...this.words],
-    };
+      exposed: [...this.exposed],
+    });
   }
 
-  static fromJSON(j: unknown): Learner | null {
+  /** Returns null when the stored model was built by another model version or vocabulary. */
+  static fromJSON(j: unknown, vocabSig = ""): Learner | null {
     const d = j as Record<string, unknown> | null;
-    if (!d || d.version !== MODEL_VERSION) return null;
+    if (!d || d.version !== MODEL_VERSION || (d.vocabSig ?? "") !== vocabSig) return null;
     const l = new Learner();
+    l.vocabSig = vocabSig;
     l.lastRoundId = d.lastRoundId as number;
     l.global = d.global as Learner["global"];
     l.totals = d.totals as Learner["totals"];
@@ -344,6 +359,7 @@ export class Learner {
     l.bigrams = new Map(d.bigrams as [string, Stat][]);
     l.trigrams = new Map(d.trigrams as [string, Stat][]);
     l.words = new Map(d.words as [string, WordStat][]);
+    l.exposed = new Map((d.exposed as [string, number][]) ?? []);
     return l;
   }
 }

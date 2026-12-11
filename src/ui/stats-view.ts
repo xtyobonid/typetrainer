@@ -66,6 +66,15 @@ export async function renderStats(root: HTMLElement, app: App): Promise<void> {
   const bmChart = lineChart([
     { name: "held-out words", color: C.main, points: bm.filter((b) => b.test === "assess-words").map((b) => ({ x: day(b.date), y: b.wpm })) },
     { name: "held-out prose", color: C.blue, points: bm.filter((b) => b.test === "assess-prose").map((b) => ({ x: day(b.date), y: b.wpm })) },
+    {
+      // Strictest transfer measure: speed on benchmark words never met anywhere in practice (not even inside prose).
+      name: "pace on never-seen words",
+      color: C.text,
+      dots: true,
+      points: rounds
+        .filter((r) => r.purpose === "assess-words" && !r.aborted && (r.metrics?.novelN ?? 0) >= 8 && r.metrics?.novelMsPerKey)
+        .map((r) => ({ x: day(r.date), y: 12000 / r.metrics.novelMsPerKey })),
+    },
   ]);
   const pauseChart = lineChart(
     [
@@ -231,6 +240,7 @@ export async function renderStats(root: HTMLElement, app: App): Promise<void> {
       const dump = JSON.parse(text);
       if (dump.format !== "typing-trainer-backup") throw new Error("not a typing-trainer backup");
       if (!confirm(`Replace ALL current data with this backup (${dump.rounds.length} rounds)?`)) return;
+      await app.flush(); // no pending write may land after the restore
       await app.db.restore(dump);
       location.reload();
     }),
