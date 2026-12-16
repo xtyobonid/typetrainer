@@ -451,6 +451,22 @@ Next:
     (z < −1) drills double (6% → 12% of practice rounds); if it clearly doesn't, they drop to 2.4%;
     never zero, so the measurement keeps running. A setting (off / less / normal / more) scales it.
     Model v7 rebuilds automatically.
+- [x] Finger movement in the weak-spot ranking (v0.10). Every pair used to be compared with the
+  average keystroke, so physically slow movements looked weak for ever: on QWERTY `ce`, `ec`, `ed`
+  and `de` are the same finger twice, and they sat in the top 10 for days.
+  - **The baseline of a pair is now this typist's own cost for that kind of movement**, fitted by
+    weighted ridge regression on all pairs typed 30+ times: same key, same finger (+ distance),
+    same hand (+ row jump), start/end of a word, capital, off home row, pinky. On the real log
+    (365 pairs) it explains 45% of the differences between pairs: same finger ×1.42, start of a
+    word ×1.44, same hand ×1.18; pinky and row barely matter for this typist.
+  - **A letter's baseline** is the average expected cost of the pairs it is typed in, so `d`
+    (mostly after `e`) isn't flagged just for its neighbours.
+  - **Result:** `ce`, `ec`, `ed` drop out; `de` falls to #22. What remains is slow *for what it is*:
+    `ad` (1.5×), `ac` (1.4×), `␣b` (1.4×), and `d`/`b` overall.
+  - It is fitted per user and refitted every ~500 keystrokes, using the layout setting; with
+    little data the ridge keeps it at the plain average. A typist who is slow at *all* same-finger
+    pairs won't see that as a weak spot (it's normal); the stats tab shows the fitted costs.
+  - Ranking only: no stats change, no rebuild.
 - [ ] Check the first live AI passages and coach note against a real API.
 - [ ] After ~7 benchmark days: are the targets still sensible with the forward-pair rule? Is the
   queue size steady under the cap? Do the slip kinds change as targets are practised?

@@ -35,6 +35,27 @@ export function presetMap(name: string): CodeMap {
   return out;
 }
 
+/** Touch-typing finger per physical key: 0–3 left pinky→index, 4–7 right index→pinky. */
+const FINGER_OF_CODE: Record<string, number> = {};
+(
+  [
+    ["Backquote Digit1 KeyQ KeyA KeyZ IntlBackslash", 0],
+    ["Digit2 KeyW KeyS KeyX", 1],
+    ["Digit3 KeyE KeyD KeyC", 2],
+    ["Digit4 Digit5 KeyR KeyT KeyF KeyG KeyV KeyB", 3],
+    ["Digit6 Digit7 KeyY KeyU KeyH KeyJ KeyN KeyM", 4],
+    ["Digit8 KeyI KeyK Comma", 5],
+    ["Digit9 KeyO KeyL Period", 6],
+    ["Digit0 Minus Equal KeyP BracketLeft BracketRight Semicolon Quote Slash Backslash", 7],
+  ] as const
+).forEach(([codes, f]) => codes.split(" ").forEach((c) => (FINGER_OF_CODE[c] = f)));
+
+export interface KeyPlace {
+  row: number;
+  col: number;
+  finger: number;
+}
+
 /** Character -> position on the keyboard, for one layout. */
 export class KeyGeometry {
   private pos = new Map<string, [number, number]>();
@@ -53,6 +74,13 @@ export class KeyGeometry {
     if (c === " ") return "Space";
     if (c === "\n") return "Enter";
     return this.codeOf.get(this.base(c)) ?? null;
+  }
+  /** Row, column and touch-typing finger of the key that types `c`, or null (space, unknown). */
+  place(c: string): KeyPlace | null {
+    const code = this.codeOf.get(this.base(c));
+    const p = code ? CODE_POS.get(code) : undefined;
+    const f = code ? FINGER_OF_CODE[code] : undefined;
+    return p && f !== undefined ? { row: p[0], col: p[1], finger: f } : null;
   }
   /** On US-style layouts, shifted symbols are known; elsewhere only letters fold case. */
   private base(c: string): string {

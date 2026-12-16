@@ -112,6 +112,7 @@ export class App {
       }
     }
     app.keyboard = keyGeometry(app.ui);
+    Learner.keyboard = app.keyboard; // movement costs in the weak-spot ranking
     app.customTexts = (await db.get<CustomText[]>("customTexts")) ?? [];
     app.applyContentPrefs();
     app.ai = { ...DEFAULT_AI, ...((await db.get<AiSettings>("aiSettings")) ?? {}) };
@@ -585,6 +586,7 @@ export class App {
     if (JSON.stringify([s.layout, s.detectedLayout ?? null]) !== before) {
       // Re-classify neighbour-key slips in the whole history for the new layout.
       this.keyboard = keyGeometry(s);
+      Learner.keyboard = this.keyboard;
       await this.flush();
       await this.rebuildModel();
     }

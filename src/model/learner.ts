@@ -1,5 +1,6 @@
 import type { Analysis } from "../core/analysis";
-import type { ErrorKind } from "../core/keys";
+import { QWERTY, type ErrorKind, type KeyGeometry } from "../core/keys";
+import { expectedLog, fitGeometry, type GeometryModel } from "./geometry";
 import type { DrillItem } from "../core/types";
 
 /** Bump when the derivation changes; the model is then rebuilt from the raw log. */
@@ -435,11 +436,32 @@ export class Learner {
    * Rank n-grams by expected real-world cost: how often they occur in natural
    * text multiplied by how much slower / more error-prone they are than this
    * typist's own baseline. Under-sampled grams get an exploration bonus.
+   *
+   * A pair's baseline is what this typist's fingers take for that *kind* of
+   * movement (same finger, one-hand row jump, start of a word, ...), fitted from
+   * their own data, so naturally slow movements aren't targeted for ever.
    */
   targets(freq: Map<string, number>, p: TargetParams): Target[] {
     const out: Target[] = [];
     const g = this.global.m;
     const ge = this.global.e;
+    const geo = this.geometryModel();
+    const pairPrior = (gram: string) => (geo ? (expectedLog(geo, gram) ?? g) : g);
+    // A letter is only weak if it is slow for the movements it is typed in: 'd' typed
+    // mostly after 'e' (same finger) is expected to be slower than average.
+    const charPrior = new Map<string, number>();
+    if (geo) {
+      const acc = new Map<string, [number, number]>();
+      for (const [gram, s] of this.bigrams) {
+        if (gram.length !== 2 || s.n === 0) continue;
+        const e = expectedLog(geo, gram);
+        if (e === null) continue;
+        const a = acc.get(gram[1]) ?? [0, 0];
+        acc.set(gram[1], [a[0] + s.n * e, a[1] + s.n]);
+      }
+      // (A letter's stats are made of exactly these transitions, so the scales match.)
+      for (const [c, [sum, n]] of acc) if (n >= 30) charPrior.set(c, sum / n);
+    }
     for (const [gram, f] of freq) {
       if (gram.length === 1 && gram === " ") continue;
       let kind: TargetKind;
@@ -448,16 +470,18 @@ export class Learner {
       if (gram.length === 1) {
         kind = "char";
         s = this.chars.get(gram);
+        priorLog = charPrior.get(gram) ?? g;
       } else if (gram.length === 2) {
         kind = "bigram";
         s = this.bigrams.get(gram);
+        priorLog = pairPrior(gram);
       } else if (gram.length === 3) {
         if (gram[1] === " ") continue;
         kind = "trigram";
         s = this.trigrams.get(gram);
         // A trigram is only interesting if it is slower than its final bigram
         // predicts (a context-specific problem), so use that as its prior.
-        priorLog = this.estimate(this.bigrams.get(gram.slice(1)), g, p.shrinkK);
+        priorLog = this.estimate(this.bigrams.get(gram.slice(1)), pairPrior(gram.slice(1)), p.shrinkK);
       } else continue;
       const est = this.estimate(s, priorLog, p.shrinkK);
       const expMs = Math.exp(est);
@@ -478,6 +502,21 @@ export class Learner {
     }
     out.sort((a, b) => b.score - a.score);
     return out;
+  }
+
+  /** Keyboard layout used for movement costs (set by the app from the layout setting). */
+  static keyboard: KeyGeometry = QWERTY;
+  private geoCache: { n: number; kb: KeyGeometry; m: GeometryModel | null } | null = null;
+
+  /** This typist's fitted movement costs (refitted as data comes in), or null with little data. */
+  geometryModel(): GeometryModel | null {
+    const kb = Learner.keyboard;
+    const n = this.global.n;
+    // Refit after every ~500 new keystrokes: the coefficients move slowly.
+    if (!this.geoCache || this.geoCache.kb !== kb || n - this.geoCache.n >= 500 || n < this.geoCache.n) {
+      this.geoCache = { n, kb, m: fitGeometry(this.bigrams, kb) };
+    }
+    return this.geoCache.m;
   }
 
   /** Stat for a 1-3 character sequence. */

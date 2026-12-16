@@ -436,9 +436,11 @@ export function whyTarget(t: Target, freq: Map<string, number>, typicalIki: numb
   const f = freq.get(t.gram) ?? 0;
   const per = f > 0 ? Math.max(1, Math.round(1 / f)) : 0;
   const often = per <= 1 ? "in almost every word" : per > 0 ? `about once every ${per} words` : "regularly";
-  const slow = t.expMs / Math.max(1, t.kind === "trigram" ? t.baselineMs : typicalIki);
+  const base = t.baselineMs || typicalIki;
+  const slow = t.expMs / Math.max(1, base);
   const parts: string[] = [];
-  if (slow > 1.1) parts.push(`takes ${slow.toFixed(1)}× ${t.kind === "trigram" ? "what its last two letters usually take" : "your usual keystroke"}`);
+  const what = t.kind === "trigram" ? "what its last two letters usually take" : t.kind === "bigram" ? "what that finger movement usually takes you" : "what you'd expect from the letters it follows";
+  if (slow > 1.1) parts.push(`takes ${slow.toFixed(1)}× ${what}`);
   if (t.errRate > 0.04) parts.push(`${Math.round(t.errRate * 100)}% first-try errors`);
   if (t.n < 10) parts.push("barely measured yet");
   return `${show(t.gram)} appears ${often} and ${parts.join(", ") || "is slightly behind your average"}.`;

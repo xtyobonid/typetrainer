@@ -10,6 +10,8 @@ import { MAX_REVIEW_QUEUE } from "../model/learner";
 import { accuracy, CALIBRATION_ROUNDS, type Accuracy, type Evaluation } from "../model/projection";
 import { validateParams } from "../policy/policy";
 import { lineChart } from "./chart";
+import { GEOMETRY_FEATURES } from "../model/geometry";
+import type { Learner } from "../model/learner";
 import { button, download, h, pct, section } from "./dom";
 import { showKey } from "./keybinds";
 import { settingsTab } from "./settings-view";
@@ -291,7 +293,7 @@ function statsTab({ app, rounds, C }: Ctx): HTMLElement[] {
   const tTable = h(
     "table",
     {},
-    h("tr", {}, ...["sequence", "your ms", "baseline", "first-try err", "rollover", "samples"].map((x) => h("th", {}, x))),
+    h("tr", {}, ...["sequence", "your ms", "expected", "first-try err", "rollover", "samples"].map((x) => h("th", {}, x))),
     ...targets.map((t) => {
       const s = L.gram(t.gram);
       return h("tr", {}, h("td", { class: "mono" }, show(t.gram)), h("td", {}, t.expMs.toFixed(0)), h("td", {}, t.baselineMs.toFixed(0)), h("td", {}, pct(t.errRate, 1)), h("td", {}, s && s.on >= 10 ? pct(s.o) : "—"), h("td", {}, String(t.n)));
@@ -350,6 +352,7 @@ function statsTab({ app, rounds, C }: Ctx): HTMLElement[] {
   return [
     section("current focus", tTable, h("h3", {}, "slowest familiar words"), h("p", { class: "sub mono" }, sw.length ? sw.map((w) => w.word).join("  ") : "—")),
     projectionSection(app, C),
+    section("finger movement", ...movement(L)),
     section("mistakes", ...mistakes),
     section("capitals and Shift", h("ul", { class: "plain" }, ...shiftLines.map((t) => h("li", {}, t)))),
     section("long sessions", ...fatigue),
@@ -518,5 +521,19 @@ function dataTab({ app, lastBackup, say, rerender }: Ctx): HTMLElement[] {
       editor,
       h("div", { class: "row" }, note, saveBtn),
     ),
+  ];
+}
+
+/** What different finger movements cost this typist, as fitted from their data. */
+function movement(L: Learner): HTMLElement[] {
+  const m = L.geometryModel();
+  if (!m) return [h("p", { class: "sub" }, "Needs a few more rounds: the fit uses letter pairs typed at least 30 times.")];
+  const rows = GEOMETRY_FEATURES.map((name, i) => [name, Math.exp(m.beta[i + 1])] as const)
+    .filter(([, x]) => Math.abs(x - 1) >= 0.05)
+    .sort((a, b) => b[1] - a[1]);
+  return [
+    h("p", { class: "sub" }, `Some letter pairs are slow for everyone, like the same finger twice. Each pair is compared with how fast you type that kind of movement, so the focus goes to pairs that are slow for what they are. Fitted from ${m.pairs} of your letter pairs; the movement explains ${Math.round(m.r2 * 100)}% of the differences between them.`),
+    h("table", {}, h("tr", {}, h("th", {}, "movement"), h("th", {}, "costs you")), ...rows.map(([name, x]) => h("tr", {}, h("td", {}, name), h("td", {}, `${x >= 1 ? "+" : ""}${Math.round((x - 1) * 100)}%`)))),
+    h("p", { class: "sub" }, `Base: ${Math.round(Math.exp(m.beta[0]))} ms for an easy alternating-hand pair. Updates as you practise.`),
   ];
 }
