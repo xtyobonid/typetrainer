@@ -81,6 +81,13 @@ export interface WordStat {
   ep?: Record<number, number>;
 }
 
+export interface Movement {
+  model: GeometryModel;
+  /** per letter: mean expected ln ms over the pairs it is typed in (all costs / unavoidable only) */
+  charAll: Map<string, number>;
+  charExcused: Map<string, number>;
+}
+
 export interface DrillCandidate {
   word: string;
   /** where most errors happen, null if the word is slow rather than error-prone */
@@ -446,22 +453,13 @@ export class Learner {
     const g = this.global.m;
     const ge = this.global.e;
     const geo = this.geometryModel();
-    const pairPrior = (gram: string) => (geo ? (expectedLog(geo, gram) ?? g) : g);
+    const mv = this.movement();
+    // Judge pairs only against the movement costs nobody can practise away (same
+    // finger, same hand, word start...): slow reaches or capitals still get flagged.
+    const pairPrior = (gram: string) => (geo ? (expectedLog(geo, gram, true) ?? g) : g);
     // A letter is only weak if it is slow for the movements it is typed in: 'd' typed
     // mostly after 'e' (same finger) is expected to be slower than average.
-    const charPrior = new Map<string, number>();
-    if (geo) {
-      const acc = new Map<string, [number, number]>();
-      for (const [gram, s] of this.bigrams) {
-        if (gram.length !== 2 || s.n === 0) continue;
-        const e = expectedLog(geo, gram);
-        if (e === null) continue;
-        const a = acc.get(gram[1]) ?? [0, 0];
-        acc.set(gram[1], [a[0] + s.n * e, a[1] + s.n]);
-      }
-      // (A letter's stats are made of exactly these transitions, so the scales match.)
-      for (const [c, [sum, n]] of acc) if (n >= 30) charPrior.set(c, sum / n);
-    }
+    const charPrior = mv?.charExcused ?? new Map<string, number>();
     for (const [gram, f] of freq) {
       if (gram.length === 1 && gram === " ") continue;
       let kind: TargetKind;
@@ -506,7 +504,9 @@ export class Learner {
 
   /** Keyboard layout used for movement costs (set by the app from the layout setting). */
   static keyboard: KeyGeometry = QWERTY;
-  private geoCache: { n: number; kb: KeyGeometry; m: GeometryModel | null } | null = null;
+  private geoCache: { n: number; kb: KeyGeometry; m: GeometryModel | null; mv: Movement | null } | null = null;
+  /** use movement costs in the speed estimate for rarely typed pairs (off only for comparisons) */
+  static movementInEstimate = true;
 
   /** This typist's fitted movement costs (refitted as data comes in), or null with little data. */
   geometryModel(): GeometryModel | null {
@@ -514,9 +514,51 @@ export class Learner {
     const n = this.global.n;
     // Refit after every ~500 new keystrokes: the coefficients move slowly.
     if (!this.geoCache || this.geoCache.kb !== kb || n - this.geoCache.n >= 500 || n < this.geoCache.n) {
-      this.geoCache = { n, kb, m: fitGeometry(this.bigrams, kb) };
+      const m = fitGeometry(this.bigrams, kb);
+      this.geoCache = { n, kb, m, mv: m ? this.buildMovement(m) : null };
     }
     return this.geoCache.m;
+  }
+
+  /** Per-letter averages of the expected movement cost, over the pairs each letter is typed in. */
+  movement(): Movement | null {
+    this.geometryModel();
+    return this.geoCache?.mv ?? null;
+  }
+
+  private buildMovement(m: GeometryModel): Movement {
+    const acc = new Map<string, [number, number, number]>();
+    for (const [gram, s] of this.bigrams) {
+      if (gram.length !== 2 || s.n === 0) continue;
+      const all = expectedLog(m, gram);
+      const exc = expectedLog(m, gram, true);
+      if (all === null || exc === null) continue;
+      const a = acc.get(gram[1]) ?? [0, 0, 0];
+      acc.set(gram[1], [a[0] + s.n * all, a[1] + s.n * exc, a[2] + s.n]);
+    }
+    // (A letter's stats are made of exactly these transitions, so the scales match.)
+    const charAll = new Map<string, number>();
+    const charExcused = new Map<string, number>();
+    for (const [c, [sa, se, n]] of acc) {
+      if (n < 30) continue;
+      charAll.set(c, sa / n);
+      charExcused.set(c, se / n);
+    }
+    return { model: m, charAll, charExcused };
+  }
+
+  /**
+   * How much slower (ln) typing `p` then `c` is expected to be than `c` usually is,
+   * from the finger movement alone. 0 when unknown. Used as the prior of pairs that
+   * have few samples of their own, e.g. a same-finger pair first met in a new word.
+   */
+  movementDelta(p: string, c: string): number {
+    if (!Learner.movementInEstimate) return 0;
+    const mv = this.movement();
+    if (!mv) return 0;
+    const base = mv.charAll.get(c);
+    const e = base === undefined ? null : expectedLog(mv.model, p + c);
+    return e === null || base === undefined ? 0 : e - base;
   }
 
   /** Stat for a 1-3 character sequence. */

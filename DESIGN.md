@@ -467,6 +467,17 @@ Next:
     little data the ridge keeps it at the plain average. A typist who is slow at *all* same-finger
     pairs won't see that as a weak spot (it's normal); the stats tab shows the fitted costs.
   - Ranking only: no stats change, no rebuild.
+  - **v0.10.1: only unavoidable movement costs are excused.** Same key, same finger (+ distance),
+    same hand and the pause before/after a word are slower for every typist and are allowed for.
+    Reaches off the home row, row jumps, the pinky and capitals are skills: they are still
+    measured, but a typist who is slow at them now gets those pairs flagged (tested with a
+    synthetic typist who is fast on the home row and slow off it). For this user it brings
+    capitals back up (`␣C` 2.0×, `S` 1.9×); reaches cost them only ~2%, so nothing else changes.
+  - **Movement in the speed projection:** a rarely typed pair now starts from its letter plus the
+    movement cost, instead of the letter alone. Backtest on 5 days: no measurable change
+    (6.0% → 6.0% net error, raw 4.2% → 4.1%), because nearly every pair met has samples of its
+    own. Kept since it can't hurt and may help the first sessions of a new typist
+    (`npm run backtest -- <backup> --movement`).
 - [ ] Check the first live AI passages and coach note against a real API.
 - [ ] After ~7 benchmark days: are the targets still sensible with the forward-pair rule? Is the
   queue size steady under the cap? Do the slip kinds change as targets are practised?

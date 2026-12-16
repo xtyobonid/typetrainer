@@ -108,11 +108,26 @@ export function fitGeometry(bigrams: Map<string, Stat>, geometry: KeyGeometry, m
   return { beta, pairs: rows.length, r2: sst > 0 ? 1 - ssr / sst : 0, geometry };
 }
 
-/** Expected ln ms for a pair under the model, or null if the pair can't be placed. */
-export function expectedLog(m: GeometryModel, gram: string): number | null {
+/**
+ * Movements that cost extra for every typist and that practice can't remove:
+ * pressing the same key twice, using the same finger twice (and how far it
+ * travels), the hand interference of two keys on one hand, and the pause
+ * before a word. Reaches off the home row, row jumps, the pinky and capitals
+ * are skills: they are measured, but a typist who is slow at them should
+ * see those pairs flagged.
+ */
+export const EXCUSED: readonly boolean[] = [true, true, true, true, false, true, true, false, false, false];
+
+/**
+ * Expected ln ms for a pair, or null if the pair can't be placed.
+ * `excusedOnly`: count only the unavoidable movement costs (for judging weak spots);
+ * otherwise everything the fit learned (for predicting speed).
+ */
+export function expectedLog(m: GeometryModel, gram: string, excusedOnly = false): number | null {
   if (gram.length !== 2) return null;
   const f = pairFeatures(gram[0], gram[1], m.geometry);
-  return f ? [1, ...f].reduce((a, v, i) => a + v * m.beta[i], 0) : null;
+  if (!f) return null;
+  return f.reduce((a, v, i) => a + (excusedOnly && !EXCUSED[i] ? 0 : v * m.beta[i + 1]), m.beta[0]);
 }
 
 /** Plain-language description of what makes a pair slow by nature ("same finger", ...). */

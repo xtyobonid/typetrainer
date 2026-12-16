@@ -10,7 +10,7 @@ import { MAX_REVIEW_QUEUE } from "../model/learner";
 import { accuracy, CALIBRATION_ROUNDS, type Accuracy, type Evaluation } from "../model/projection";
 import { validateParams } from "../policy/policy";
 import { lineChart } from "./chart";
-import { GEOMETRY_FEATURES } from "../model/geometry";
+import { EXCUSED, GEOMETRY_FEATURES } from "../model/geometry";
 import type { Learner } from "../model/learner";
 import { button, download, h, pct, section } from "./dom";
 import { showKey } from "./keybinds";
@@ -528,12 +528,12 @@ function dataTab({ app, lastBackup, say, rerender }: Ctx): HTMLElement[] {
 function movement(L: Learner): HTMLElement[] {
   const m = L.geometryModel();
   if (!m) return [h("p", { class: "sub" }, "Needs a few more rounds: the fit uses letter pairs typed at least 30 times.")];
-  const rows = GEOMETRY_FEATURES.map((name, i) => [name, Math.exp(m.beta[i + 1])] as const)
+  const rows = GEOMETRY_FEATURES.map((name, i) => [name, Math.exp(m.beta[i + 1]), EXCUSED[i]] as const)
     .filter(([, x]) => Math.abs(x - 1) >= 0.05)
     .sort((a, b) => b[1] - a[1]);
   return [
-    h("p", { class: "sub" }, `Some letter pairs are slow for everyone, like the same finger twice. Each pair is compared with how fast you type that kind of movement, so the focus goes to pairs that are slow for what they are. Fitted from ${m.pairs} of your letter pairs; the movement explains ${Math.round(m.r2 * 100)}% of the differences between them.`),
-    h("table", {}, h("tr", {}, h("th", {}, "movement"), h("th", {}, "costs you")), ...rows.map(([name, x]) => h("tr", {}, h("td", {}, name), h("td", {}, `${x >= 1 ? "+" : ""}${Math.round((x - 1) * 100)}%`)))),
+    h("p", { class: "sub" }, `Some movements are slower for every typist, like the same finger twice; those are allowed for, so such pairs are only flagged if they are slow even for that. Reaches, row jumps, the pinky and capitals are skills: pairs that are slow because of them are flagged. Fitted from ${m.pairs} of your letter pairs; the movement explains ${Math.round(m.r2 * 100)}% of the differences between them.`),
+    h("table", {}, h("tr", {}, h("th", {}, "movement"), h("th", {}, "costs you"), h("th", {}, "")), ...rows.map(([name, x, excused]) => h("tr", {}, h("td", {}, name), h("td", {}, `${x >= 1 ? "+" : ""}${Math.round((x - 1) * 100)}%`), h("td", { class: "sub" }, excused ? "slower for everyone: allowed for" : "a skill: pairs slow because of it are flagged")))),
     h("p", { class: "sub" }, `Base: ${Math.round(Math.exp(m.beta[0]))} ms for an easy alternating-hand pair. Updates as you practise.`),
   ];
 }

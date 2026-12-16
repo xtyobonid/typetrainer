@@ -206,7 +206,9 @@ export function passageDifficulty(spec: Pick<RoundSpec, "words" | "seps">, L: Le
 /** Expected ln(interval) for typing `c` after `p2 p` (trigram -> bigram -> char -> global, shrunk). */
 export function expectedLogIki(L: Learner, p2: string, p: string, c: string, g = L.global.m): number {
   const shrink = (s: Stat | undefined, prior: number) => (!s || s.n === 0 ? prior : (s.n * s.m + SHRINK_K * prior) / (s.n + SHRINK_K));
-  return shrink(L.trigrams.get(p2 + p + c), shrink(L.bigrams.get(p + c), shrink(L.chars.get(c), g)));
+  // A rarely typed pair starts from its letter, adjusted for the finger movement it takes.
+  const letter = shrink(L.chars.get(c), g);
+  return shrink(L.trigrams.get(p2 + p + c), shrink(L.bigrams.get(p + c), letter + L.movementDelta(p, c)));
 }
 
 /** Net and raw WPM implied by a passage estimate, with the calibrated error count and cost. */

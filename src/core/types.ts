@@ -113,7 +113,7 @@ export interface RoundRecord extends RoundSpec {
   appVersion: string;
 }
 
-export const APP_VERSION = "0.10.0";
+export const APP_VERSION = "0.10.1";
 
 /** Everything the typing view captured for one round. */
 export interface Capture {

@@ -29,6 +29,7 @@ const dump = JSON.parse((buf[0] === 0x1f && buf[1] === 0x8b ? gunzipSync(buf) : 
 const kv = new Map(dump.kvEntries);
 const vocab = new Vocab(JSON.parse(readFileSync(new URL("../public/data/words.json", import.meta.url), "utf8")));
 const keyboard = keyGeometry(migrateUi(kv.get("ui")));
+Learner.keyboard = keyboard;
 // Same starting-speed prior as App.externalPrior (median of 5+ imported English Monkeytype results).
 const eng = (dump.external ?? []).filter((e) => e.language?.startsWith("english") && e.wpm > 0).map((e) => e.wpm).sort((a, b) => a - b);
 // Same lookup as App.zipf.
@@ -105,4 +106,17 @@ if (process.argv.includes("--ablate")) {
     const a = accuracy(run(o).evaluations.filter((e) => e.n >= CALIBRATION_ROUNDS))!;
     console.log(`  ${label.padEnd(38)} ${pct(a.mape)}    ${pct(a.mapeRaw)}    ${pct(a.within)}`);
   }
+}
+if (process.argv.includes("--movement")) {
+  // Does the finger-movement prior for rarely typed pairs make the projection more accurate?
+  console.log("\nmovement prior (after calibration):       net err   raw err   in range");
+  for (const on of [false, true]) {
+    Learner.movementInEstimate = on;
+    const es = run({}).evaluations.filter((e) => e.n >= CALIBRATION_ROUNDS);
+    const a = accuracy(es)!;
+    const novel = accuracy(es.filter((e) => e.kind !== "words"))!;
+    const early = accuracy(run({}).evaluations.filter((e) => e.n < 150))!;
+    console.log(`  ${(on ? "with movement" : "without").padEnd(38)} ${pct(a.mape)}    ${pct(a.mapeRaw)}    ${pct(a.within)}   (prose/code ${pct(novel.mape)}; first 150 rounds raw ${pct(early.mapeRaw)})`);
+  }
+  Learner.movementInEstimate = true;
 }
