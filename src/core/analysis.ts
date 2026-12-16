@@ -1,4 +1,5 @@
 import { Engine, isSeparator, type SpaceMode } from "./engine";
+import { classifyError, handOf, type ErrorKind, type KeyGeometry } from "./keys";
 import { BACKSPACE, CTRL_BACKSPACE, type KeyEvent, type RoundSummary } from "./types";
 
 /** Gaps longer than this are treated as pauses (looked away, stopped) and ignored. */
@@ -22,10 +23,30 @@ export interface Attempt {
   prev2: string;
   prev: string;
   ch: string;
+  /** character that follows `ch` in the text ("" at the end of the round) */
+  next: string;
   ok: boolean;
   typed: string;
   word: number;
+  /** position in the word (word length = the separator after it) */
+  pos: number;
+  /** kind of slip, for errors */
+  kind?: ErrorKind;
 }
+
+/** A capital or shifted symbol typed while a Shift key was held. */
+export interface ShiftUse {
+  /** which Shift was held ("B" = both) */
+  side: "L" | "R" | "B";
+  /** hand that types the shifted key (from the physical key code), null if unknown */
+  hand: "L" | "R" | null;
+  /** ms from pressing Shift to pressing the key */
+  lead: number;
+  ok: boolean;
+}
+
+/** [event index of the shifted key, Shift side, ms Shift was down before it] (v0.8+) */
+export type ShiftPress = [number, "L" | "R" | "B", number];
 
 export interface WordResult {
   word: string;
@@ -51,6 +72,9 @@ export interface Analysis {
   attempts: Attempt[];
   words: WordResult[];
   summary: RoundSummary;
+  /** active time spent on mistakes: wrong keys, backspaces and getting back into the flow */
+  lostMs: number;
+  shifts: ShiftUse[];
 }
 
 export interface Layout {
@@ -59,6 +83,12 @@ export interface Layout {
   mode?: SpaceMode;
   /** key-release times parallel to events (-1 = unknown) */
   ups?: number[];
+  /** physical key code per event ("" = unknown), v0.8+ */
+  codes?: string[];
+  /** Shift presses behind shifted keys, v0.8+ */
+  shifts?: ShiftPress[];
+  /** keyboard layout geometry for neighbour-key slips (default QWERTY) */
+  keyboard?: KeyGeometry;
 }
 
 export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400, layout: Layout = {}): Analysis {
@@ -95,6 +125,9 @@ export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400,
   let okKeys = 0;
   let backspaces = 0;
   let hesitations = 0;
+  let lostMs = 0;
+  let recovering = false;
+  const okAt = new Array<boolean>(events.length).fill(false);
 
   const ctx = (wi: number, pos: number): [string, string] => {
     const w = words[wi];
@@ -105,6 +138,13 @@ export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400,
     const p2 = stream[stream.length - 2] ?? " ";
     return [p2, p];
   };
+  /** the character after position `pos` of word `wi` in the text stream */
+  const nextChar = (wi: number, pos: number): string => {
+    const w = words[wi];
+    if (pos < w.length - 1) return w[pos + 1];
+    if (pos === w.length - 1) return wi < n - 1 ? sep(wi) : "";
+    return words[wi + 1]?.[0] ?? "";
+  };
 
   for (let ei = 0; ei < events.length; ei++) {
     const [t, k] = events[ei];
@@ -114,11 +154,15 @@ export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400,
     const typedBefore = eng.typed[wi];
     const pos = typedBefore.length;
     const prefixOk = w.startsWith(typedBefore);
+    const gap = lastT === null ? 0 : t - lastT;
     if (lastT !== null && t - lastT >= AFK_MS) {
       afkTotal += t - lastT;
       afk[wi] = true;
     }
     lastT = t;
+    const lose = () => {
+      if (gap > 0 && gap < AFK_MS) lostMs += gap;
+    };
 
     if (k === BACKSPACE || k === CTRL_BACKSPACE) {
       if (eng.apply(k)) {
@@ -127,6 +171,8 @@ export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400,
         // word: that is the word being corrected, not the untouched current one.
         corrections[typedBefore.length > 0 ? wi : eng.index]++;
       }
+      lose();
+      recovering = true;
       prev = null;
       continue;
     }
@@ -138,14 +184,19 @@ export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400,
 
     const expected = prefixOk ? (pos < w.length ? w[pos] : sep(wi)) : null;
     const ok = expected !== null && k === expected;
+    okAt[ei] = ok;
     if (firstT[wi] === null) firstT[wi] = t;
+    // Lost time: every wrong key, every backspace, and the first correct key after them.
+    if (!ok || recovering) lose();
+    recovering = !ok;
 
     if (expected !== null) {
       const key = `${wi}:${pos}`;
       if (!attempted.has(key)) {
         attempted.add(key);
         const [p2, p] = ctx(wi, pos);
-        attempts.push({ prev2: p2, prev: p, ch: expected, ok, typed: k, word: wi });
+        const next = nextChar(wi, pos);
+        attempts.push({ prev2: p2, prev: p, ch: expected, next, ok, typed: k, word: wi, pos, ...(ok ? {} : { kind: classifyError(expected, k, p, next, layout.keyboard) }) });
       }
     }
     if (!ok) errors[wi]++;
@@ -228,5 +279,10 @@ export function analyze(words: string[], events: KeyEvent[], hesitationMs = 400,
     wordsTyped: results.filter((r) => r.typed !== "").length,
     wordsCorrect: results.filter((r) => r.correct).length,
   };
-  return { transitions, dwells, attempts, words: results, summary };
+  const shifts: ShiftUse[] = [];
+  for (const [ei, side, lead] of layout.shifts ?? []) {
+    if (ei < 0 || ei >= events.length || !(lead >= 0)) continue;
+    shifts.push({ side, hand: handOf(layout.codes?.[ei]), lead, ok: okAt[ei] });
+  }
+  return { transitions, dwells, attempts, words: results, summary, lostMs, shifts };
 }

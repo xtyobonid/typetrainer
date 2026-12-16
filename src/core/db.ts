@@ -9,6 +9,9 @@ export type Store = "rounds" | "kv" | "policies" | "external" | "snapshots";
 /** kv keys that must never leave the machine via export. */
 export const PRIVATE_KEYS = new Set(["aiSettings"]);
 
+/** kv keys holding models derived from the raw log: rebuilt, never exported or restored. */
+export const DERIVED_KEYS = new Set(["learner", "projector"]);
+
 function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     r.onsuccess = () => resolve(r.result);
@@ -130,7 +133,7 @@ export class DB {
     for (const r of dump.rounds) tx.objectStore("rounds").put(r);
     for (const p of dump.policies) tx.objectStore("policies").put(p);
     for (const e of dump.external) tx.objectStore("external").put(e);
-    for (const [k, v] of dump.kvEntries) if (k !== "learner" && !PRIVATE_KEYS.has(k)) tx.objectStore("kv").put(v, k);
+    for (const [k, v] of dump.kvEntries) if (!DERIVED_KEYS.has(k) && !PRIVATE_KEYS.has(k)) tx.objectStore("kv").put(v, k);
     for (const [k, v] of keep) tx.objectStore("kv").put(v, k);
     await done(tx);
   }

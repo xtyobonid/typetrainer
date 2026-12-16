@@ -1,11 +1,14 @@
 import { focusMask } from "../coach/insights";
 import { Engine } from "../core/engine";
-import { BACKSPACE, CTRL_BACKSPACE, type KeyEvent, type RoundSpec } from "../core/types";
+import { BACKSPACE, CTRL_BACKSPACE, type Capture, type KeyEvent, type RoundSpec } from "../core/types";
+import { matchKey, type KeyBinds } from "./keybinds";
 
 export interface TypingCallbacks {
   onStart(): void;
-  onComplete(spec: RoundSpec, events: KeyEvent[], ups: number[]): void;
-  onSkip(spec: RoundSpec, events: KeyEvent[], ups: number[]): void;
+  onComplete(spec: RoundSpec, cap: Capture): void;
+  onSkip(spec: RoundSpec, cap: Capture): void;
+  /** start the same round over (the partial attempt is still kept) */
+  onRestart(spec: RoundSpec, cap: Capture): void;
   onEscape(): void;
 }
 
@@ -17,6 +20,12 @@ export class TypingView {
   private events: KeyEvent[] = [];
   /** key-release time for each event (same index), -1 until released */
   private ups: number[] = [];
+  /** physical key of each event */
+  private codes: string[] = [];
+  /** Shift presses behind shifted keys */
+  private shifts: Capture["shifts"] = [];
+  /** Shift keys currently held: code -> keydown timeStamp */
+  private shiftDown = new Map<string, number>();
   /** physical key (e.code) -> index of its pending keydown event */
   private down = new Map<string, number>();
   private t0: number | null = null;
@@ -32,15 +41,19 @@ export class TypingView {
     private wordsEl: HTMLElement,
     private caret: HTMLElement,
     private cb: TypingCallbacks,
+    private keys: () => KeyBinds,
   ) {
     window.addEventListener("keydown", (e) => this.onKey(e));
     // Key releases give hold time and rollover (pressing the next key before releasing this one).
     window.addEventListener("keyup", (e) => {
+      this.shiftDown.delete(e.code);
       const i = this.down.get(e.code);
       if (i === undefined || this.t0 === null) return;
       this.down.delete(e.code);
       this.ups[i] = Math.round((e.timeStamp - this.t0) * 10) / 10;
     });
+    // A Shift released while the window was unfocused never reports a keyup.
+    window.addEventListener("blur", () => this.shiftDown.clear());
     window.addEventListener("resize", () => this.layout());
   }
 
@@ -60,6 +73,8 @@ export class TypingView {
     this.masks = highlight && spec.purpose === "practice" && marks.length ? spec.words.map((w) => focusMask(w, marks)) : [];
     this.events = [];
     this.ups = [];
+    this.codes = [];
+    this.shifts = [];
     this.down = new Map();
     this.t0 = null;
     this.scroll = 0;
@@ -158,15 +173,25 @@ export class TypingView {
   }
 
   private onKey(e: KeyboardEvent): void {
-    if (e.key === "Escape") {
+    if (e.key === "Shift") {
+      if (!e.repeat) this.shiftDown.set(e.code, e.timeStamp);
+      return;
+    }
+    const keys = this.keys();
+    if (matchKey(e, keys.stats)) {
       e.preventDefault();
       this.cb.onEscape();
       return;
     }
     if (!this.active) return;
-    if (e.key === "Tab") {
+    if (matchKey(e, keys.skip)) {
       e.preventDefault();
-      this.cb.onSkip(this.spec, this.events, this.ups);
+      this.cb.onSkip(this.spec, this.capture());
+      return;
+    }
+    if (matchKey(e, keys.restart)) {
+      e.preventDefault();
+      this.cb.onRestart(this.spec, this.capture());
       return;
     }
     let k: string | null = null;
@@ -189,7 +214,14 @@ export class TypingView {
     }
     this.events.push([Math.round((e.timeStamp - this.t0) * 10) / 10, k]);
     this.ups.push(-1);
+    this.codes.push(e.code ?? "");
     this.down.set(e.code, this.events.length - 1);
+    if (e.shiftKey && k.length === 1 && k !== " " && k !== "\n" && this.shiftDown.size) {
+      const sides = [...this.shiftDown.keys()];
+      const side = sides.length > 1 ? "B" : sides[0] === "ShiftRight" ? "R" : "L";
+      const lead = e.timeStamp - Math.max(...this.shiftDown.values());
+      this.shifts.push([this.events.length - 1, side, Math.round(lead * 10) / 10]);
+    }
     if (!changed) return;
 
     const after = this.engine.index;
@@ -206,7 +238,11 @@ export class TypingView {
     this.idleTimer = window.setTimeout(() => this.setBlink(true), 600);
 
     if (this.engine.done) {
-      this.cb.onComplete(this.spec, this.events, this.ups);
+      this.cb.onComplete(this.spec, this.capture());
     }
+  }
+
+  private capture(): Capture {
+    return { events: this.events, ups: this.ups, codes: this.codes, shifts: this.shifts };
   }
 }

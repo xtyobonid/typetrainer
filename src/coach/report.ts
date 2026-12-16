@@ -1,8 +1,10 @@
 import type { App } from "../app";
+import { ERROR_LABEL } from "../core/keys";
 import { matchedPenalty, type WordSample } from "../core/metrics";
 import type { RoundRecord } from "../core/types";
 import { MODEL_VERSION, type Learner, type Target } from "../model/learner";
 import { BOUNDS, DEFAULT_PARAMS, isControlGram } from "../policy/policy";
+import { habitSummary } from "./insights";
 
 const DAY = 86_400_000;
 const r1 = (x: number) => Math.round(x * 10) / 10;
@@ -30,6 +32,55 @@ export function dailySummary(rounds: RoundRecord[]) {
         ),
       };
     });
+}
+
+/** A break longer than this starts a new session. */
+export const SESSION_GAP_MS = 15 * 60_000;
+export const FATIGUE_BUCKETS = [0, 10, 20, 40, 60] as const;
+
+/**
+ * Speed in word rounds by minutes of typing into a session, relative to the
+ * first 10 minutes of the same session (so day-to-day form cancels out).
+ * Descriptive: later rounds also differ in which words came up.
+ */
+export function fatigueCurve(rounds: RoundRecord[]) {
+  const sorted = [...rounds].sort((a, b) => a.ts - b.ts);
+  const sessions: { min: number; wpm: number; words: boolean }[][] = [];
+  let cur: { min: number; wpm: number; words: boolean }[] = [];
+  let lastEnd = -Infinity;
+  let active = 0;
+  for (const r of sorted) {
+    if (r.ts - lastEnd > SESSION_GAP_MS) {
+      if (cur.length) sessions.push(cur);
+      cur = [];
+      active = 0;
+    }
+    lastEnd = r.ts + r.summary.durationMs;
+    if (r.purpose === "practice" && !r.aborted && r.summary.wordsTyped >= 10) cur.push({ min: active / 60000, wpm: r.summary.wpm, words: r.kind === "words" });
+    active += r.summary.durationMs;
+  }
+  if (cur.length) sessions.push(cur);
+  const buckets = FATIGUE_BUCKETS.map((lo, i) => ({ lo, hi: FATIGUE_BUCKETS[i + 1] ?? Infinity, ratios: [] as number[], rounds: 0 }));
+  let used = 0;
+  for (const s of sessions) {
+    const w = s.filter((x) => x.words);
+    const first = w.filter((x) => x.min < 10);
+    if (first.length < 3) continue;
+    const base = mean(first.map((x) => x.wpm))!;
+    used++;
+    for (const b of buckets) {
+      const xs = w.filter((x) => x.min >= b.lo && x.min < b.hi);
+      if (xs.length < 2) continue;
+      b.ratios.push(mean(xs.map((x) => x.wpm))! / base);
+      b.rounds += xs.length;
+    }
+  }
+  return {
+    sessions: used,
+    buckets: buckets
+      .filter((b) => b.ratios.length)
+      .map((b) => ({ label: b.hi === Infinity ? `${b.lo}+ min` : `${b.lo}–${b.hi} min`, sessions: b.ratios.length, rounds: b.rounds, rel: mean(b.ratios)! - 1 })),
+  };
 }
 
 export function benchmarks(rounds: RoundRecord[]) {
@@ -90,9 +141,13 @@ function describeTargets(ts: Target[]) {
   }));
 }
 
+/**
+ * Slowest words typed cleanly at least 3 times. Words under 3 letters are left
+ * out: their time per key is dominated by starting the word, not by the word.
+ */
 export function slowWords(l: Learner, limit = 15) {
   return [...l.words.entries()]
-    .filter(([, s]) => s.n >= 2)
+    .filter(([w, s]) => s.n >= 3 && w.length >= 3)
     .map(([w, s]) => ({ word: w, msPerKey: r1(Math.exp(s.m)), errRate: r3(s.e), typed: s.a }))
     .sort((a, b) => b.msPerKey - a.msPerKey)
     .slice(0, limit);
@@ -169,6 +224,17 @@ export async function buildReport(app: App): Promise<string> {
     interventionCheck,
     itemExperiment,
     slowestFamiliarWords: slowWords(app.learner),
+    mistakeHabits: (() => {
+      const hs = habitSummary(app.learner.habits);
+      if (!hs) return null;
+      return {
+        firstTryErrors: hs.errors,
+        shareOfActiveTimeOnMistakesPct: r1(hs.lostShare * 100),
+        kinds: hs.kinds.map((k) => ({ kind: ERROR_LABEL[k.kind], pct: r1(k.share * 100) })),
+        sameHandShiftPct: hs.sameHandShift === null ? null : r1(hs.sameHandShift * 100),
+      };
+    })(),
+    fatigue: fatigueCurve(rounds),
   };
 
   return `You are reviewing the training log of an adaptive typing trainer for one user.

@@ -1,7 +1,36 @@
 import type { Analysis } from "../core/analysis";
+import type { ErrorKind } from "../core/keys";
+import type { DrillItem } from "../core/types";
 
 /** Bump when the derivation changes; the model is then rebuilt from the raw log. */
-export const MODEL_VERSION = 5;
+export const MODEL_VERSION = 7;
+
+/** Most words kept in the review queue; the least valuable are dropped beyond this. */
+export const MAX_REVIEW_QUEUE = 300;
+
+/** Typing habits that are diagnostics, not targets (cumulative since the start). */
+export interface Habits {
+  /** first-attempt errors by kind */
+  errKinds: Partial<Record<ErrorKind, number>>;
+  /** active ms spent on mistakes (wrong keys, backspaces, re-entry) */
+  lostMs: number;
+  /** active ms of rounds that contributed to lostMs */
+  activeMs: number;
+  /** shifted keys typed with Shift held, known hand */
+  shiftN: number;
+  /** ... of which with the Shift on the same hand as the key */
+  shiftSame: number;
+  /** sum of ms Shift was held before the key */
+  shiftLead: number;
+  shiftLeadN: number;
+  /** capitals/shifted keys with left vs right Shift */
+  shiftL: number;
+  shiftR: number;
+}
+
+export function blankHabits(): Habits {
+  return { errKinds: {}, lostMs: 0, activeMs: 0, shiftN: 0, shiftSame: 0, shiftLead: 0, shiftLeadN: 0, shiftL: 0, shiftR: 0 };
+}
 
 /** Samples averaged into a sequence's frozen "when you started" baseline. */
 export const BASELINE_N = 20;
@@ -45,6 +74,20 @@ export interface WordStat {
   f: number;
   /** fluent review repetitions completed */
   r: number;
+  /** slips since the last fluent attempt while not queued (a word is queued on the second, v6) */
+  s?: number;
+  /** first-try errors by position in the word (v7) */
+  ep?: Record<number, number>;
+}
+
+export interface DrillCandidate {
+  word: string;
+  /** where most errors happen, null if the word is slow rather than error-prone */
+  pos: number | null;
+  errRate: number;
+  /** ms per key relative to typical */
+  slow: number;
+  need: number;
 }
 
 /** Notable things that happened while folding in a round (for feedback). */
@@ -127,6 +170,17 @@ export class Learner {
   exposed = new Map<string, number>();
   /** identifies the vocabulary the model was built with (rank/held-out split depend on it) */
   vocabSig = "";
+  habits: Habits = blankHabits();
+  /** stuck words considered for drills (drilled or deliberately left out), oldest first */
+  drills: DrillItem[] = [];
+
+  logDrill(items: DrillItem[]): void {
+    for (const it of items) {
+      // a word keeps the arm and starting point of the first time it was chosen
+      if (this.drills.some((d) => d.word === it.word)) continue;
+      this.drills.push(it);
+    }
+  }
 
   /** Record practice exposure of held-out words, so benchmarks can report truly unseen words. */
   expose(words: Iterable<string>): void {
@@ -156,12 +210,20 @@ export class Learner {
    * `trackWord` returns false for held-out vocabulary so benchmarks never feed
    * the word-level review queue.
    */
-  update(an: Analysis, ts: number, trackWord: (w: string) => boolean = () => true): UpdateEvents {
+  update(an: Analysis, ts: number, trackWord: (w: string) => boolean = () => true, opts: { timing?: boolean } = {}): UpdateEvents {
     const events: UpdateEvents = { graduated: [], queued: [], recovered: [] };
     this.totals.rounds++;
     this.totals.words += an.summary.wordsTyped;
     this.totals.keys += an.summary.keystrokes;
     this.totals.ms += an.summary.durationMs;
+    if (opts.timing === false) {
+      // Drill rounds: back-to-back repetition makes sequences briefly faster than they
+      // really are, so they never feed speed, error or review statistics. Their effect
+      // is measured where it matters, in later ordinary rounds.
+      this.habits.lostMs += an.lostMs;
+      this.habits.activeMs += an.summary.durationMs;
+      return events;
+    }
     for (const t of an.transitions) {
       const x = Math.log(t.iki);
       this.global.n++;
@@ -200,28 +262,59 @@ export class Learner {
       const err = at.ok ? 0 : 1;
       this.global.a++;
       this.global.e = ewma(this.global.e, err, this.global.a, 0.002);
-      for (const [map, key] of [
-        [this.chars, at.ch],
-        [this.bigrams, at.prev + at.ch],
-        [this.trigrams, at.prev2 + at.prev + at.ch],
-      ] as const) {
+      if (at.kind) this.habits.errKinds[at.kind] = (this.habits.errKinds[at.kind] ?? 0) + 1;
+      // Typing the *next* character too early (dropping the s in "st", or the last
+      // letter before a space) is a problem of the sequence ch->next, not of ch or
+      // of what came before it, so the error is charged to that forward bigram.
+      const keys: [Map<string, Stat>, string][] =
+        !at.ok && at.next && at.typed === at.next
+          ? [[this.bigrams, at.ch + at.next]]
+          : [
+              [this.chars, at.ch],
+              [this.bigrams, at.prev + at.ch],
+              [this.trigrams, at.prev2 + at.prev + at.ch],
+            ];
+      for (const [map, key] of keys) {
         const s = this.stat(map, key);
         s.a++;
         s.e = ewma(s.e, err, s.a, 0.05);
         s.last = ts;
       }
     }
+    const h = this.habits;
+    h.lostMs += an.lostMs;
+    h.activeMs += an.summary.durationMs;
+    for (const s of an.shifts) {
+      if (s.side === "L") h.shiftL++;
+      else if (s.side === "R") h.shiftR++;
+      if (s.lead > 0 && s.lead < 1500) {
+        h.shiftLead += s.lead;
+        h.shiftLeadN++;
+      }
+      if (s.hand && s.side !== "B") {
+        h.shiftN++;
+        if (s.side === s.hand) h.shiftSame++;
+      }
+    }
     const typical = this.typicalIki;
-    for (const r of an.words) {
+    const errAt = new Map<number, number[]>();
+    for (const at of an.attempts) if (!at.ok) (errAt.get(at.word) ?? errAt.set(at.word, []).get(at.word)!).push(at.pos);
+    for (const [wi, r] of an.words.entries()) {
       // Skip the half-typed word an aborted round stopped on: it says nothing reliable.
       if (r.typed === "" || !r.finished || !trackWord(r.word)) continue;
       let w = this.words.get(r.word);
       if (!w) {
-        w = { n: 0, m: 0, a: 0, e: 0, i: 0, ni: 0, first: ts, last: ts, due: 0, ivl: 0, f: 0, r: 0 };
+        w = { n: 0, m: 0, a: 0, e: 0, i: 0, ni: 0, first: ts, last: ts, due: 0, ivl: 0, f: 0, r: 0, s: 0 };
         this.words.set(r.word, w);
       }
       w.a++;
       w.e = ewma(w.e, r.errors > 0 || r.corrections > 0 ? 1 : 0, w.a, 0.3);
+      // Where in the word first-try errors happen (word-specific habits like "carrer").
+      for (const p of errAt.get(wi) ?? []) {
+        const ep = (w.ep ??= {});
+        ep[p] = (ep[p] ?? 0) + 1;
+        if (Object.values(ep).reduce((a, b) => a + b, 0) > 30) for (const k of Object.keys(ep)) ep[+k] = Math.floor(ep[+k] / 2);
+      }
       if (r.msPerKey !== null) {
         const x = Math.log(r.msPerKey);
         w.n++;
@@ -237,12 +330,23 @@ export class Learner {
       // Spaced review: a word typed slowly or wrongly is re-queued soon; each
       // fluent repetition multiplies the interval until it graduates.
       const fluent = r.clean && r.msPerKey !== null && r.msPerKey < typical * 1.3 && r.maxIki < typical * 3;
+      // One slip on a word is mostly noise (at ~6% errors per key, a third of all
+      // words would qualify). A word is queued when it is clearly slow, or when it
+      // goes wrong a second time without a fluent attempt in between.
+      const clearlySlow = r.msPerKey !== null && (r.msPerKey > typical * 1.8 || r.maxIki > typical * 5);
       if (!fluent) {
-        if (w.due === 0) events.queued.push(r.word);
+        if (w.due === 0) {
+          w.s = (w.s ?? 0) + 1;
+          if (!clearlySlow && w.s < 2) continue;
+          events.queued.push(r.word);
+        }
+        w.s = 0;
         w.ivl = MIN_REVIEW_IVL;
         w.due = ts + w.ivl;
         w.r = 0;
-      } else if (w.due > 0 && ts >= w.due) {
+      } else if (w.due === 0) {
+        w.s = 0;
+      } else if (ts >= w.due) {
         // Only a fluent repetition at/after the due time counts: typing the
         // word again early (it is common, or appeared twice) is not spacing.
         if (w.r === 0) events.recovered.push(r.word);
@@ -252,14 +356,66 @@ export class Learner {
         if (w.due === 0) events.graduated.push(r.word);
       }
     }
+    if (events.queued.length) this.capQueue();
     return events;
   }
 
-  /** Words whose review time has come, most overdue relative to interval first. */
-  dueWords(now: number, limit: number): string[] {
-    const due: [string, number][] = [];
+  /** Words currently scheduled for review. */
+  get queueSize(): number {
+    let n = 0;
+    for (const w of this.words.values()) if (w.due > 0) n++;
+    return n;
+  }
+
+  /**
+   * Words that spaced review is not fixing: typed at least 4 times, still in the
+   * queue, and still error-prone or clearly slow. `pos` is the spot where most of
+   * the word's first-try errors happen (null when the problem is speed only).
+   */
+  drillCandidates(weight: (word: string) => number = () => 1): DrillCandidate[] {
+    const typical = this.typicalIki;
+    const out: DrillCandidate[] = [];
     for (const [word, s] of this.words) {
-      if (s.due > 0 && s.due <= now) due.push([word, (now - s.due) / s.ivl]);
+      if (s.due <= 0 || s.a < 4 || word.length < 4) continue;
+      const slow = s.n > 0 ? Math.exp(s.m) / typical : 1;
+      if (s.e < 0.35 && slow < 1.4) continue;
+      let pos: number | null = null;
+      let best = 1; // a spot needs at least 2 errors
+      for (const [p, c] of Object.entries(s.ep ?? {})) if (c > best && +p < word.length) [pos, best] = [+p, c];
+      out.push({ word, pos, errRate: s.e, slow, need: (s.e + Math.max(0, slow - 1)) * weight(word) });
+    }
+    return out.sort((a, b) => b.need - a.need);
+  }
+
+  /**
+   * Keep the queue small enough to actually work through: beyond the cap, drop
+   * the words that are least behind (mildest slowness and error rate).
+   */
+  private capQueue(): void {
+    const queued = [...this.words].filter(([, w]) => w.due > 0);
+    if (queued.length <= MAX_REVIEW_QUEUE) return;
+    const g = this.global.m;
+    const need = ([, w]: [string, WordStat]) => (w.n ? w.m - g : 0) + w.e;
+    queued.sort((a, b) => need(a) - need(b));
+    for (const [, w] of queued.slice(0, queued.length - MAX_REVIEW_QUEUE)) {
+      w.due = 0;
+      w.r = 0;
+      w.s = 0;
+    }
+  }
+
+  /**
+   * Words whose review time has come, most valuable first: how far behind the
+   * word is (slowness, error rate), how common it is (`weight`), and how overdue.
+   */
+  dueWords(now: number, limit: number, weight: (word: string) => number = () => 1): string[] {
+    const due: [string, number][] = [];
+    const g = this.global.m;
+    for (const [word, s] of this.words) {
+      if (s.due <= 0 || s.due > now) continue;
+      const behind = (s.n ? Math.exp(Math.max(0, s.m - g)) : 1) + s.e;
+      const overdue = 1 + Math.min(2, (now - s.due) / s.ivl);
+      due.push([word, behind * overdue * weight(word)]);
     }
     due.sort((a, b) => b[1] - a[1]);
     return due.slice(0, limit).map((d) => d[0]);
@@ -354,6 +510,8 @@ export class Learner {
       trigrams: [...this.trigrams],
       words: [...this.words],
       exposed: [...this.exposed],
+      habits: this.habits,
+      drills: this.drills,
     });
   }
 
@@ -371,6 +529,8 @@ export class Learner {
     l.trigrams = new Map(d.trigrams as [string, Stat][]);
     l.words = new Map(d.words as [string, WordStat][]);
     l.exposed = new Map((d.exposed as [string, number][]) ?? []);
+    l.habits = { ...blankHabits(), ...((d.habits as Habits) ?? {}) };
+    l.drills = (d.drills as DrillItem[]) ?? [];
     return l;
   }
 }

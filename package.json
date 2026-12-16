@@ -1,13 +1,16 @@
 {
   "name": "typing-trainer",
   "private": true,
-  "version": "0.7.2",
+  "version": "0.9.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "start": "vite build && vite preview",
     "test": "vitest run",
+    "backtest": "vite-node scripts/backtest.ts",
+    "fatigue": "vite-node scripts/fatigue.ts",
+    "exe": "node scripts/build-exe.mjs",
     "data": "python scripts/build_data.py"
   },
   "dependencies": {

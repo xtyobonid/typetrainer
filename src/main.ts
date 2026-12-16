@@ -3,18 +3,23 @@ import "@fontsource/roboto-mono/500.css";
 import "./style.css";
 import { App } from "./app";
 import { caption, type Card } from "./coach/insights";
-import type { KeyEvent, RoundRecord, RoundSpec } from "./core/types";
+import type { Capture, RoundRecord, RoundSpec } from "./core/types";
+import { CALIBRATION_ROUNDS, type Evaluation } from "./model/projection";
+import { showKey } from "./ui/keybinds";
 import { renderStats } from "./ui/stats-view";
+import { applyCachedTheme, applyTheme } from "./ui/theme";
 import { TypingView } from "./ui/typing-view";
 
 const $ = (id: string) => document.getElementById(id)!;
+
+applyCachedTheme(); // paint in the user's colours before the database has opened
 
 const LABEL: Record<string, string> = {
   "assess-words": "benchmark · held-out words",
   "assess-prose": "benchmark · held-out prose",
 };
 
-function status(rec: RoundRecord | null, app: App): void {
+function status(rec: RoundRecord | null, app: App, ev: Evaluation | null = null): void {
   const el = $("status");
   if (el.classList.contains("error")) return; // keep a storage warning visible
   const today = `today ${app.roundsToday} · ${(app.msToday / 60000).toFixed(1)} min`;
@@ -28,7 +33,18 @@ function status(rec: RoundRecord | null, app: App): void {
   const strong = document.createElement("span");
   strong.className = "last";
   strong.textContent = `${Math.round(s.wpm)} wpm  ${Math.round(s.acc * 100)}%`;
-  el.append(strong, `  ${label}  ·  ${today}`);
+  el.append(strong);
+  if (ev && app.ui.projection !== "off") {
+    const proj = document.createElement("span");
+    proj.className = "proj";
+    const diff = Math.round((ev.a / ev.p - 1) * 100);
+    const inRange = ev.a >= ev.lo && ev.a <= ev.hi;
+    proj.textContent = `  projected ${Math.round(ev.p)} (${Math.round(ev.lo)}–${Math.round(ev.hi)}) ${diff > 0 ? "+" : ""}${diff}%${ev.n < CALIBRATION_ROUNDS ? " · calibrating" : ""}`;
+    proj.title = `${inRange ? "Inside" : "Outside"} the projected 80% range. Raw: ${Math.round(ev.ar)} vs ${Math.round(ev.pr)} projected. The projection is made from the text, your sequence statistics before this round and the time; see progress → stats.`;
+    if (!inRange) proj.classList.add(ev.a > ev.hi ? "above" : "below");
+    el.append(proj);
+  }
+  el.append(`  ${label}  ·  ${today}`);
   el.classList.remove("pulse");
   void el.offsetWidth;
   el.classList.add("pulse");
@@ -61,6 +77,29 @@ function showCard(card: Card | null): void {
   el.classList.add("visible");
 }
 
+/** Footer hints follow the user's key bindings. */
+function footer(app: App): void {
+  const k = app.ui.keys;
+  const hint = (key: string, what: string) => {
+    const s = document.createElement("span");
+    for (const [i, part] of showKey(key).split(" + ").entries()) {
+      if (i) s.append("+");
+      const kbd = document.createElement("kbd");
+      kbd.textContent = part;
+      s.append(kbd);
+    }
+    s.append(` ${what}`);
+    return s;
+  };
+  $("footer").replaceChildren(
+    hint(k.skip, "skip"),
+    hint(k.restart, "restart"),
+    hint(k.stats, "progress"),
+    hint("Ctrl+Backspace", "delete word"),
+  );
+  $("stats-link").title = `progress (${showKey(k.stats)})`;
+}
+
 async function main(): Promise<void> {
   const loading = $("loading");
   let app: App;
@@ -71,40 +110,64 @@ async function main(): Promise<void> {
     throw e;
   }
   loading.remove();
+  applyTheme(app.ui.theme);
+  footer(app);
   if (import.meta.env.DEV) (window as unknown as { __app: App }).__app = app; // debugging aid
   app.onPersistError = (m) => {
     const el = $("status");
-    el.textContent = `⚠ could not save to browser storage (${m}). Export your data from the progress page.`;
+    el.textContent = `⚠ could not save to browser storage (${m}). Export your data from the data tab.`;
     el.classList.add("error");
   };
 
   const statsEl = $("stats");
   let statsOpen = false;
 
-  const next = () => {
-    const spec = app.nextSpec();
+  const show = (spec: RoundSpec) => {
     view.load(spec, app.ui.highlight);
-    $("mode").textContent = app.ui.captions ? caption(spec) : spec.purpose === "practice" ? spec.kind : "";
+    let mode = app.ui.captions ? caption(spec) : spec.purpose === "practice" ? spec.kind : "";
+    // Never before benchmarks: a visible target changes how a round is typed.
+    if (app.ui.projection === "before" && spec.purpose === "practice") {
+      const p = app.previewProjection(spec);
+      mode += `${mode ? "  ·  " : ""}projected ${Math.round(p.wpm)} wpm (${Math.round(p.lo)}–${Math.round(p.hi)})`;
+    }
+    $("mode").textContent = mode;
   };
+  const next = () => show(app.nextSpec());
 
-  const view = new TypingView($("words-wrapper"), $("words"), $("caret"), {
-    onStart() {
-      $("card").classList.add("dim");
+  const view = new TypingView(
+    $("words-wrapper"),
+    $("words"),
+    $("caret"),
+    {
+      onStart() {
+        $("card").classList.add("dim");
+      },
+      onComplete(spec: RoundSpec, cap: Capture) {
+        const res = app.record(spec, cap, false);
+        status(res?.record ?? null, app, res?.evaluation ?? null);
+        showCard(res?.card ?? null);
+        next();
+      },
+      onSkip(spec: RoundSpec, cap: Capture) {
+        app.record(spec, cap, true); // also marks a skipped benchmark as done, even untouched
+        status(null, app);
+        showCard(null);
+        next();
+      },
+      onRestart(spec: RoundSpec, cap: Capture) {
+        // Benchmarks can't be retaken (that would let the best attempt count): restart = skip.
+        app.record(spec, cap, true);
+        status(null, app);
+        if (spec.purpose === "practice") show(spec);
+        else {
+          showCard(null);
+          next();
+        }
+      },
+      onEscape: () => toggleStats(),
     },
-    onComplete(spec: RoundSpec, events: KeyEvent[], ups: number[]) {
-      const res = app.record(spec, events, false, ups);
-      status(res?.record ?? null, app);
-      showCard(res?.card ?? null);
-      next();
-    },
-    onSkip(spec: RoundSpec, events: KeyEvent[], ups: number[]) {
-      app.record(spec, events, true, ups); // also marks a skipped benchmark as done, even untouched
-      status(null, app);
-      showCard(null);
-      next();
-    },
-    onEscape: () => toggleStats(),
-  });
+    () => app.ui.keys,
+  );
 
   function toggleStats(): void {
     statsOpen = !statsOpen;
@@ -114,8 +177,9 @@ async function main(): Promise<void> {
       statsEl.scrollTop = 0;
       statsEl.replaceChildren("loading…");
       void renderStats(statsEl, app);
-    } else if (!view.inProgress) {
-      next(); // policy or display settings may have changed
+    } else {
+      footer(app);
+      if (!view.inProgress) next(); // policy or display settings may have changed
     }
   }
 

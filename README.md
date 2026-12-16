@@ -13,15 +13,27 @@ npm test
 
 Keep the same port: browser storage is per origin, and all of your history lives in IndexedDB for
 `localhost:5317`. A compressed backup is written automatically to `backups/` once a day, keeping 7
-daily and 12 monthly backups. **progress → export all data** is still there for moving machines.
+daily and 12 monthly backups. **progress → data → export all data** is still there for moving machines.
+
+## Sharing it without Node (Windows)
+`npm run exe` builds `release/typetrainer.exe` (~94 MB, everything inside). Send that one file.
+Double-clicking it opens the trainer in the default browser; a small window stays open while it
+runs (close it to stop). Backups go to a `backups` folder next to the .exe, so put it somewhere
+permanent (e.g. Documents), not in Downloads. The first time, Windows SmartScreen may say
+"Windows protected your PC" because the file is unsigned: **More info → Run anyway**.
+It uses the same address as `npm start`, so on your own machine both see the same data.
 
 ## Keys
 | key | action |
 |---|---|
 | type | rounds run back to back; stop whenever you like, nothing is lost |
 | `tab` | skip the current round (partial data is still kept) |
-| `esc` | open or close progress (benchmarks, focus, policy, data) |
+| `shift`+`tab` | restart the current round (a benchmark can't be retaken: it counts as skipped) |
+| `esc` | open or close progress (`1`–`5` switch tabs: today, progress, stats, settings, data) |
 | `ctrl`+`backspace` | delete word |
+
+Skip, restart and progress can be remapped under **progress → settings**, along with colours,
+which kinds of round appear, code languages, vocabulary range, and your own texts for prose rounds.
 
 ## What happens automatically
 - Each round is words, prose or code, built from your current weaknesses, spaced review of slow
@@ -36,7 +48,7 @@ Add an API key under **progress → settings** (OpenAI-compatible, e.g. OpenRout
 The trainer then writes a short daily coach note and practice passages in your own registers
 (chat, email, code). Everything is generated in the background with a hard cap of 8 calls a day.
 Training works the same without it. The key is stored only in your browser and is never exported.
-**progress → copy coach report** produces a full report you can paste into any LLM by hand.
+**progress → data → copy coach report** produces a full report you can paste into any LLM by hand.
 
 ## Data
 - Run `python scripts/build_data.py` (needs `pip install wordfreq`) to regenerate `public/data`.

@@ -1,4 +1,4 @@
-import { PRIVATE_KEYS, type DB } from "../core/db";
+import { DERIVED_KEYS, PRIVATE_KEYS, type DB } from "../core/db";
 import { localDate } from "../core/types";
 
 export interface BackupInfo {
@@ -17,7 +17,7 @@ export async function buildDump(db: DB) {
     rounds: await db.all("rounds"),
     policies: await db.all("policies"),
     external: await db.all("external"),
-    kvEntries: (await db.kvEntries()).filter(([k]) => !PRIVATE_KEYS.has(k) && k !== "learner"),
+    kvEntries: (await db.kvEntries()).filter(([k]) => !PRIVATE_KEYS.has(k) && !DERIVED_KEYS.has(k)),
   };
 }
 

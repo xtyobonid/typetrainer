@@ -3,6 +3,7 @@ import type { Learner, Target } from "../model/learner";
 import type { Vocab } from "../model/vocab";
 import { isControlGram, type Policy } from "../policy/policy";
 import type { Passage } from "./ai-text";
+import { buildDrill } from "./drill";
 import { codeLines, fillTemplate, templateSymbols } from "./code";
 import { layoutCodeText, layoutLines } from "./layout";
 import { hashString, pickWeighted, seeded, shuffle, type Rng } from "./rng";
@@ -28,10 +29,19 @@ const LOWER = /^[a-z ]+$/;
 
 export class Generator {
   private recentSentences: number[] = [];
+  private recentCustom: number[] = [];
   private symbolFreq = new Map<string, number>();
   private commonWords: number;
   /** Optional supplier of cached AI passages (removes the passage it returns). */
   aiSource?: (kind: "prose" | "code", focus: string[]) => Passage | undefined;
+  /** the user's own texts, as sentences */
+  customSentences: string[] = [];
+  /** share of prose rounds drawn from them */
+  customShare = 0;
+  /** languages for generated code rounds */
+  codeLangs: ("js" | "py" | "misc")[] = ["js", "py", "misc"];
+  /** probability that a practice round is a drill (set by the app from evidence + preference) */
+  drillShare = 0;
 
   constructor(
     private vocab: Vocab,
@@ -93,9 +103,14 @@ export class Generator {
 
   practice(policy: Policy, rng: Rng = Math.random): RoundSpec {
     const p = policy.params;
+    const all = this.targets(policy);
+    if (this.drillShare > 0 && rng() < this.drillShare) {
+      const zipf = (w: string) => Math.pow(10, 0.3 * (this.vocab.zipf[this.vocab.rank.get(w) ?? -1] ?? 3));
+      const d = buildDrill(policy, this.vocab, this.learner(), all, rng, zipf);
+      if (d) return d;
+    }
     const kinds = (["words", "prose", "code"] as const).filter((k) => k !== "prose" || this.corpus.train.length > 0);
     const kind = pickWeighted([...kinds], (k) => p.kindWeights[k], rng) ?? "words";
-    const all = this.targets(policy);
     if ((kind === "prose" || kind === "code") && this.aiSource && rng() < p.aiShare) {
       const passage = this.aiSource(kind, all.slice(0, p.topTargets).map((t) => t.gram));
       if (passage) {
@@ -139,7 +154,25 @@ export class Generator {
     const mixTotal = p.mix.natural + p.mix.targeted + p.mix.review + p.mix.explore || 1;
     const quota = (x: number) => Math.round((x / mixTotal) * n);
 
-    const pool = allTargets.filter((t) => LOWER.test(t.gram) && v.wordsContaining(t.gram).length > 0).slice(0, p.topTargets);
+    // Candidate words for a gram within the vocabulary limit (lists are in rank order).
+    const memo = new Map<string, number[]>();
+    const within = (gram: string) => {
+      const all = v.wordsContaining(gram);
+      if (!all.length || all[all.length - 1] < p.vocabLimit) return all;
+      const hit = memo.get(gram);
+      if (hit) return hit;
+      let lo = 0;
+      let hi = all.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (all[mid] < p.vocabLimit) lo = mid + 1;
+        else hi = mid;
+      }
+      const out = all.slice(0, lo);
+      memo.set(gram, out);
+      return out;
+    };
+    const pool = allTargets.filter((t) => LOWER.test(t.gram) && within(t.gram).length > 0).slice(0, p.topTargets);
     const targets = this.chooseTargets(pool, p.targetsPerRound, rng);
     const used = new Set<string>();
     const out: { w: string; s: Source }[] = [];
@@ -155,7 +188,7 @@ export class Generator {
     const nt = targets.length ? quota(p.mix.targeted) : 0;
     for (let i = 0, tries = 0; i < nt && tries < nt * 20; tries++) {
       const t = targets[i % targets.length];
-      const cands = v.wordsContaining(t.gram);
+      const cands = within(t.gram);
       const sample = Array.from({ length: Math.min(40, cands.length) }, () => cands[Math.floor(rng() * cands.length)]);
       const idx = pickWeighted(sample, (j) => {
         const seen = learner.words.get(v.words[j])?.a ?? 0;
@@ -165,15 +198,17 @@ export class Generator {
     }
 
     // Review: words that were slow or wrong, re-presented on an expanding schedule.
+    // Common words first: fixing them pays off more often in real text.
     // (Re-checked against the held-out split in case the vocabulary changed.)
-    for (const w of learner.dueWords(Date.now(), quota(p.mix.review) * 2)) {
+    const zipfOf = (w: string) => v.zipf[v.rank.get(w) ?? -1] ?? 3;
+    for (const w of learner.dueWords(Date.now(), quota(p.mix.review) * 2, (w) => Math.pow(10, 0.3 * zipfOf(w)))) {
       if (out.filter((o) => o.s === "review").length >= quota(p.mix.review)) break;
       if (!v.isHeldOut(w)) add(w, "review");
     }
 
     // Explore: never-typed, less common words (direct exposure to the unfamiliar).
     const ne = quota(p.mix.explore);
-    const exploreSampler = v.sampler(p.targetAlpha, "train");
+    const exploreSampler = v.sampler(p.targetAlpha, "train", p.vocabLimit);
     for (let i = 0, tries = 0; i < ne && tries < ne * 60; tries++) {
       const j = exploreSampler.sample(rng);
       if (v.zipf[j] > p.exploreZipfMax || learner.words.has(v.words[j])) continue;
@@ -214,22 +249,25 @@ export class Generator {
   prose(policy: Policy, allTargets: Target[], rng: Rng = Math.random): RoundSpec {
     const p = policy.params;
     const targets = this.chooseTargets(allTargets.slice(0, p.topTargets), p.targetsPerRound, rng);
-    const list = this.corpus.train;
+    const own = this.customSentences.length > 0 && rng() < this.customShare;
+    const list = own ? this.customSentences : this.corpus.train;
+    const recent = own ? this.recentCustom : this.recentSentences;
     const score = (s: string) => {
       const padded = " " + s + " ";
       let x = 0;
       for (const t of targets) if (padded.includes(t.gram)) x += 1;
       return x;
     };
-    const chosen = this.pickSentences(list, p.proseChars, score, rng, this.recentSentences);
-    this.recentSentences.push(...chosen);
-    if (this.recentSentences.length > Math.floor(list.length * 0.6)) this.recentSentences.splice(0, chosen.length);
+    const chosen = this.pickSentences(list, p.proseChars, score, rng, recent);
+    recent.push(...chosen);
+    if (recent.length > Math.floor(list.length * 0.6)) recent.splice(0, chosen.length);
     const words = chosen.map((i) => list[i]).join(" ").split(" ").filter(Boolean);
+    const source = own ? ("custom" as const) : ("prose" as const);
     return {
       kind: "prose",
       purpose: "practice",
       words,
-      sources: words.map(() => "prose" as const),
+      sources: words.map(() => source),
       targets: targets.map((t) => t.gram),
       policyId: policy.id,
     };
@@ -251,7 +289,9 @@ export class Generator {
       const sk = " " + templateSymbols(t) + " ";
       return 1 + 3 * targets.filter((x) => sk.includes(x.gram)).length;
     };
-    const lang = pickWeighted(["js", "py", "misc"] as const, (l) => ({ js: 0.45, py: 0.35, misc: 0.2 })[l], rng)!;
+    const share = { js: 0.45, py: 0.35, misc: 0.2 } as const;
+    const langs = this.codeLangs.length ? this.codeLangs : (["js", "py", "misc"] as const);
+    const lang = pickWeighted([...langs], (l) => share[l], rng)!;
     const lines = codeLines(lang, p.codeLines, (list) => pickWeighted(list, weight, rng)!, (t) => fillTemplate(t, word, rng), rng);
     const laid = layoutLines(lines);
     return {

@@ -45,11 +45,39 @@ describe("Learner", () => {
   it("schedules slow words for review and round-trips through JSON", () => {
     const l = new Learner();
     l.global.m = Math.log(100);
-    l.update(analyze(["puzzle"], [[0, "p"], [100, "u"], [800, "z"], [900, "z"], [1000, "l"], [1100, "e"]]), 1000);
+    const slow: KeyEvent[] = [[0, "p"], [100, "u"], [800, "z"], [900, "z"], [1000, "l"], [1100, "e"]];
+    l.update(analyze(["puzzle"], slow), 1000);
+    // One mildly slow attempt is not enough to queue a word...
+    expect(l.words.get("puzzle")!.due).toBe(0);
+    l.update(analyze(["puzzle"], slow), 1000);
+    // ...a second one is.
     expect(l.words.get("puzzle")!.due).toBeGreaterThan(1000);
     expect(l.dueWords(1000 + 11 * 60_000, 5)).toEqual(["puzzle"]);
     const copy = Learner.fromJSON(JSON.parse(JSON.stringify(l.toJSON())))!;
     expect(copy.words.get("puzzle")).toEqual(l.words.get("puzzle"));
+  });
+
+  it("queues a clearly slow word at once, and a fluent attempt clears a first slip", () => {
+    const l = new Learner();
+    l.global.m = Math.log(100);
+    l.global.n = 10_000; // a settled typical speed
+    l.update(analyze(["puzzle"], [[0, "p"], [100, "u"], [1400, "z"], [1500, "z"], [1600, "l"], [1700, "e"]]), 1000);
+    expect(l.words.get("puzzle")!.due).toBeGreaterThan(0);
+    const fluent: KeyEvent[] = [[0, "t"], [100, "h"], [200, "e"], [300, "m"]];
+    l.update(analyze(["them"], [[0, "t"], [100, "x"], [200, "Backspace"], [300, "h"], [400, "e"], [500, "m"]]), 1000);
+    expect(l.words.get("them")!.s).toBe(1);
+    l.update(analyze(["them"], fluent), 2000);
+    expect(l.words.get("them")!.s).toBe(0);
+    expect(l.words.get("them")!.due).toBe(0);
+  });
+
+  it("charges a letter typed too early to the pair, not to the skipped letter", () => {
+    const l = new Learner();
+    // "best" typed as "bet" + correction: the s was overtaken by the t
+    l.update(analyze(["best"], [[0, "b"], [100, "e"], [200, "t"], [300, "Backspace"], [400, "s"], [500, "t"]]), 1);
+    expect(l.bigrams.get("st")!.e).toBeGreaterThan(0);
+    expect(l.chars.get("s")?.e ?? 0).toBe(0);
+    expect(l.habits.errKinds.anticipation).toBe(1);
   });
 });
 

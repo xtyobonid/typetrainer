@@ -78,6 +78,20 @@ export function computeMetrics(an: Analysis, seenBefore: (w: string) => boolean)
   if (an.dwells.length >= 10) m.dwellMedian = quantile(an.dwells, 0.5);
   if (novel.length) m.novelMsPerKey = geoMean(novel);
   if (familiar.length) m.familiarMsPerKey = geoMean(familiar);
+  // Rhythm: spread of clean intervals relative to the median (lower = more even).
+  if (ikis.length >= 20) m.ikiSpread = (quantile(ikis, 0.75) - quantile(ikis, 0.25)) / quantile(ikis, 0.5);
+  // Share of active time spent on mistakes (wrong keys, backspacing, getting going again).
+  if (an.summary.durationMs > 0) m.lostShare = an.lostMs / an.summary.durationMs;
+  const errs = an.attempts.filter((a) => a.kind);
+  if (errs.length) {
+    m.errN = errs.length;
+    for (const a of errs) m[`err_${a.kind}`] = (m[`err_${a.kind}`] ?? 0) + 1;
+  }
+  const sh = an.shifts.filter((s) => s.hand && s.side !== "B");
+  if (sh.length) {
+    m.shiftN = sh.length;
+    m.shiftSame = sh.filter((s) => s.side === s.hand).length;
+  }
   for (const k of Object.keys(m)) if (!Number.isFinite(m[k])) delete m[k];
   return m;
 }

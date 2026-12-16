@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { callLlm, parseNote, writeCoachNote, DEFAULT_AI } from "../src/coach/ai";
-import { benchmarkCard, caption, CardScheduler, EXPLAINERS, focusMask, initialCardState, milestoneCard, sinceSnapshot, sinceStart, type BenchPoint } from "../src/coach/insights";
+import { callLlm, listModels, parseNote, testConnection, writeCoachNote, DEFAULT_AI } from "../src/coach/ai";
+import { benchmarkCard, caption, CardScheduler, EXPLAINERS, focusMask, initialCardState, milestoneCard, shortenNote, sinceSnapshot, sinceStart, type BenchPoint } from "../src/coach/insights";
 import { analyze } from "../src/core/analysis";
 import type { KeyEvent, RoundRecord } from "../src/core/types";
 import { BASELINE_N, Learner } from "../src/model/learner";
@@ -54,10 +54,10 @@ describe("cards", () => {
     expect(milestoneCard(b, { ...b, words: 1100 })).toBeNull();
   });
 
-  it("is intermittent and rotates through explainers", () => {
+  it("is intermittent (by typing time) and shows each explainer once", () => {
     const sched = new CardScheduler(initialCardState(), 3);
     const l = new Learner();
-    const rec = { purpose: "practice", kind: "words", sources: ["natural"], date: "2026-01-01", aborted: false } as unknown as RoundRecord;
+    const rec = { purpose: "practice", kind: "words", sources: ["natural"], date: "2026-01-01", aborted: false, summary: { durationMs: 60_000 } } as unknown as RoundRecord;
     const ctx = { learner: l, before: { ...l.totals }, record: rec, events: { graduated: [], queued: [], recovered: [] }, snapshots: [], benches: [], freq: new Map(), params: DEFAULT_PARAMS, targets: [] };
     const shown = Array.from({ length: 9 }, () => sched.next(ctx));
     expect(shown.filter(Boolean)).toHaveLength(3);
@@ -65,9 +65,19 @@ describe("cards", () => {
     const kinds = new Set(shown.filter(Boolean).map((c) => c!.title));
     expect(kinds.size).toBe(3);
     expect(EXPLAINERS.every((e) => e.body.length < 260)).toBe(true);
+    // short rounds: three 20-second rounds are not enough for a 3-minute spacing
+    const quick = new CardScheduler(initialCardState(), 3);
+    const short = { ...ctx, record: { ...rec, summary: { durationMs: 20_000 } } as unknown as RoundRecord };
+    expect(Array.from({ length: 8 }, () => quick.next(short)).filter(Boolean)).toHaveLength(0);
+    // once every explainer has been seen, explainer cards stop
+    const done = new CardScheduler({ ...initialCardState(), seenExplainers: EXPLAINERS.map((e) => e.id) }, 1);
+    expect(done.build("explainer", ctx)).toBeNull();
   });
 
   it("captions and focus masks", () => {
+    const long = "You have typed 9,880 words over 3 days. Your current focus is capital S (341ms, 3.1× baseline), the digraph 'ti' (23% errors). Benchmarks show 73-81 WPM on fresh prose across three days.";
+    expect(shortenNote(long)).toBe("You have typed 9,880 words over 3 days. Your current focus is capital S (341ms, 3.1× baseline), the digraph 'ti' (23% errors). Full note: progress → today.");
+    expect(shortenNote("Short.")).toBe("Short.");
     expect(caption({ kind: "words", purpose: "practice", words: ["a", "b"], sources: ["review", "explore"], targets: ["th", " q"], policyId: "x" })).toBe("words  ·  focus ‘th’  ‘␣q’  ·  1 review  ·  1 new");
     expect(caption({ kind: "words", purpose: "assess-words", words: [], sources: [], targets: [], policyId: "A1" })).toBe("");
     expect(focusMask("quoth", ["th", " q"])).toEqual([true, false, false, true, true]);
@@ -95,5 +105,18 @@ describe("AI coach", () => {
     expect(seen!.url).toBe("https://openrouter.ai/api/v1/chat/completions");
     expect(seen!.auth).toBe("Bearer k");
     await expect(callLlm({ ...DEFAULT_AI }, "s", "u", fake)).rejects.toThrow(/not configured/);
+  });
+
+  it("lists models and tests the connection", async () => {
+    const urls: string[] = [];
+    const fake = (async (url: string) => {
+      urls.push(url);
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "b/model" }, { id: "a/model" }] }));
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+    }) as unknown as typeof fetch;
+    const s = { ...DEFAULT_AI, apiKey: "k", model: "a/model" };
+    expect(await listModels(s, fake)).toEqual(["a/model", "b/model"]);
+    expect(await testConnection(s, fake)).toBe("ok");
+    expect(urls).toEqual(["https://openrouter.ai/api/v1/models", "https://openrouter.ai/api/v1/chat/completions"]);
   });
 });

@@ -49,7 +49,7 @@ export function allowed(ip: string, headers: Record<string, string | string[] | 
   return true;
 }
 
-function handler(dir: string) {
+export function handler(dir: string) {
   return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const url = req.url ?? "";
     if (!url.startsWith("/api/backup")) return next();

@@ -1,6 +1,37 @@
 import type { RoundRecord, RoundSpec } from "../core/types";
-import { BASELINE_N, Learner, type DailySnapshot, type Target, type TargetParams, type UpdateEvents } from "../model/learner";
+import { ERROR_LABEL, type ErrorKind } from "../core/keys";
+import { BASELINE_N, Learner, type DailySnapshot, type Habits, type Target, type TargetParams, type UpdateEvents } from "../model/learner";
 import { isControlGram, type PolicyParams } from "../policy/policy";
+
+export interface HabitSummary {
+  errors: number;
+  /** error kinds by frequency */
+  kinds: { kind: ErrorKind; n: number; share: number }[];
+  /** share of active time spent on mistakes */
+  lostShare: number;
+  /** Shift: share of capitals typed with the Shift on the same hand (null = not measured yet) */
+  sameHandShift: number | null;
+  shiftN: number;
+  shiftLeadMs: number | null;
+  /** share of Shift presses with the left Shift */
+  leftShift: number | null;
+}
+
+export function habitSummary(h: Habits): HabitSummary | null {
+  const kinds = (Object.entries(h.errKinds) as [ErrorKind, number][]).filter(([, n]) => n > 0);
+  const errors = kinds.reduce((a, [, n]) => a + n, 0);
+  if (!errors && !h.shiftN) return null;
+  const sides = h.shiftL + h.shiftR;
+  return {
+    errors,
+    kinds: kinds.map(([kind, n]) => ({ kind, n, share: n / Math.max(1, errors) })).sort((a, b) => b.n - a.n),
+    lostShare: h.activeMs > 0 ? h.lostMs / h.activeMs : 0,
+    sameHandShift: h.shiftN >= 20 ? h.shiftSame / h.shiftN : null,
+    shiftN: h.shiftN,
+    shiftLeadMs: h.shiftLeadN >= 20 ? h.shiftLead / h.shiftLeadN : null,
+    leftShift: sides >= 20 ? h.shiftL / sides : null,
+  };
+}
 
 /** Between-round feedback. Kept short: one title, one or two sentences. */
 export interface Card {
@@ -11,7 +42,7 @@ export interface Card {
   tag?: string;
 }
 
-export type CardKind = "benchmark" | "progress" | "week" | "weekly" | "rollover" | "graduated" | "plan" | "review" | "milestone" | "explainer" | "coach";
+export type CardKind = "benchmark" | "progress" | "week" | "weekly" | "rollover" | "habits" | "graduated" | "plan" | "review" | "milestone" | "explainer" | "coach";
 
 export const show = (g: string) => `‘${g.replace(/ /g, "␣").replace(/\n/g, "↵")}’`;
 const ms = (x: number) => `${Math.round(x)} ms`;
@@ -47,7 +78,7 @@ export const EXPLAINERS: Explainer[] = [
   {
     id: "spacing",
     title: "why stumbled words come back later",
-    body: "A word you typed slowly or wrongly returns after ~10 minutes, then at ×3 longer intervals each time it goes smoothly. Spaced repetition is one of the most robust findings in learning research.",
+    body: "A word that trips you up twice, or is clearly slow, returns after ~10 minutes, then at ×3 longer intervals each time it goes smoothly. Spaced repetition is one of the most robust findings in learning research.",
     tag: "[E]",
     when: "review",
   },
@@ -127,6 +158,12 @@ export const EXPLAINERS: Explainer[] = [
     title: "short and often is fine",
     body: "Practice spread across days usually beats the same amount crammed together. There is no session length to hit: stop whenever, and come back tomorrow.",
     tag: "[E]",
+  },
+  {
+    id: "slips",
+    title: "not all typos are the same",
+    body: "Typing a letter too early (the next one overtakes it) is a timing slip between keys; hitting a neighbour is an aiming slip. The trainer charges early letters to the pair involved, so the pair gets practised.",
+    tag: "[T]",
   },
 ];
 
@@ -418,6 +455,10 @@ export function caption(spec: RoundSpec): string {
     return ["words", ...bits].join("  ·  ");
   }
   if (spec.kind === "prose") return t ? `prose  ·  chosen for ${t}` : "prose";
+  if (spec.kind === "drill") {
+    const ws = (spec.drill ?? []).filter((d) => d.arm === "drill").map((d) => d.word);
+    return ["drill", ws.length && `words you keep tripping on: ${ws.join(", ")}`, t && `trouble spots ${t}`].filter(Boolean).join("  ·  ");
+  }
   return t ? `code  ·  symbols ${t}` : "code";
 }
 
@@ -441,18 +482,26 @@ export interface CardContext {
 
 export interface CardState {
   roundsSince: number;
+  /** active typing ms since the last card */
+  msSince?: number;
   rotation: number;
   seenExplainers: string[];
   pendingRecovered: string[];
   pendingGraduated: string[];
   shownCoachDate: string;
   lastWeekly: string;
+  /** day the rollover card was last shown (it changes slowly) */
+  lastRollover?: string;
+  lastHabits?: string;
 }
 
-export const ROTATION: CardKind[] = ["progress", "review", "plan", "explainer", "week", "rollover", "graduated", "explainer"];
+export const ROTATION: CardKind[] = ["progress", "review", "plan", "explainer", "week", "habits", "rollover", "graduated", "explainer"];
+
+/** Never two cards back to back, however long a round is. */
+export const MIN_ROUNDS_BETWEEN_CARDS = 2;
 
 export function initialCardState(): CardState {
-  return { roundsSince: 0, rotation: 0, seenExplainers: [], pendingRecovered: [], pendingGraduated: [], shownCoachDate: "", lastWeekly: "" };
+  return { roundsSince: 0, msSince: 0, rotation: 0, seenExplainers: [], pendingRecovered: [], pendingGraduated: [], shownCoachDate: "", lastWeekly: "" };
 }
 
 export function daysBetween(a: string, b: string): number {
@@ -460,13 +509,15 @@ export function daysBetween(a: string, b: string): number {
 }
 
 export class CardScheduler {
-  constructor(public state: CardState, public every = 6) {}
+  /** `minutes`: active typing time between rotation cards */
+  constructor(public state: CardState, public minutes = 3) {}
 
   next(ctx: CardContext): Card | null {
     const st = this.state;
     st.pendingRecovered = [...new Set([...st.pendingRecovered, ...ctx.events.recovered])].slice(-20);
     st.pendingGraduated = [...new Set([...st.pendingGraduated, ...ctx.events.graduated])].slice(-20);
     st.roundsSince++;
+    st.msSince = (st.msSince ?? 0) + (ctx.record.summary?.durationMs ?? 0);
 
     const r = ctx.record;
     if (r.purpose === "assess-words" || r.purpose === "assess-prose") {
@@ -486,7 +537,7 @@ export class CardScheduler {
     }
     const coach = this.build("coach", ctx);
     if (coach) return this.emit(coach);
-    if (st.roundsSince < this.every) return null;
+    if (st.roundsSince < MIN_ROUNDS_BETWEEN_CARDS || (st.msSince ?? 0) < this.minutes * 60_000) return null;
 
     for (let i = 0; i < ROTATION.length; i++) {
       const kind = ROTATION[(st.rotation + i) % ROTATION.length];
@@ -501,6 +552,7 @@ export class CardScheduler {
 
   private emit(c: Card): Card {
     this.state.roundsSince = 0;
+    this.state.msSince = 0;
     return c;
   }
 
@@ -563,19 +615,18 @@ export class CardScheduler {
         return null;
       }
       case "explainer": {
+        // Each explainer is shown once as a card; afterwards they live under "how it works".
         const ctxTag = contextTag(ctx.record);
-        let pool = EXPLAINERS.filter((e) => !st.seenExplainers.includes(e.id));
-        if (!pool.length) {
-          st.seenExplainers = [];
-          pool = EXPLAINERS;
-        }
+        const pool = EXPLAINERS.filter((e) => !st.seenExplainers.includes(e.id));
+        if (!pool.length) return null;
         const e = pool.find((x) => x.when && x.when === ctxTag) ?? pool[0];
         st.seenExplainers.push(e.id);
         return { kind, title: e.title, body: e.body, tag: e.tag };
       }
       case "rollover": {
         const g = l.global;
-        if (g.on < 1500) return null;
+        if (g.on < 1500 || st.lastRollover === ctx.record.date) return null;
+        st.lastRollover = ctx.record.date;
         const start = g.ob;
         const now = g.o;
         const change = Math.abs(now - start) >= 0.03 ? ` (when you started: ${Math.round(start * 100)}%)` : "";
@@ -586,16 +637,46 @@ export class CardScheduler {
           tag: "[T]",
         };
       }
+      case "habits": {
+        const hs = habitSummary(l.habits);
+        if (!hs || hs.errors < 150 || st.lastHabits === ctx.record.date) return null;
+        st.lastHabits = ctx.record.date;
+        const [a, b] = hs.kinds;
+        return {
+          kind,
+          title: `mistakes cost ${Math.round(hs.lostShare * 100)}% of your typing time`,
+          body: `Most common: ${ERROR_LABEL[a.kind]} (${Math.round(a.share * 100)}%)${b ? `, then ${ERROR_LABEL[b.kind]} (${Math.round(b.share * 100)}%)` : ""}. That counts wrong keys, backspacing and getting going again.`,
+          tag: "[T]",
+        };
+      }
       case "coach": {
         const n = ctx.coachNote;
         if (!n || st.shownCoachDate === ctx.record.date) return null;
         st.shownCoachDate = ctx.record.date;
-        return { kind, title: n.headline, body: n.body };
+        return { kind, title: n.headline, body: shortenNote(n.body) };
       }
       default:
         return null;
     }
   }
+}
+
+/**
+ * The between-round card has room for about two lines: keep whole sentences
+ * up to ~180 characters and point to the full note.
+ */
+export function shortenNote(body: string, max = 180): string {
+  const more = " Full note: progress → today.";
+  if (body.length <= max) return body;
+  // A sentence ends at . ! ? followed by whitespace (so "3.1×" is not split).
+  const sentences = body.split(/(?<=[.!?])\s+/);
+  let out = "";
+  for (const s of sentences) {
+    if ((out + " " + s).trim().length > max) break;
+    out = (out + " " + s).trim();
+  }
+  if (!out) out = body.slice(0, max - 1).replace(/\s+\S*$/, "") + "…";
+  return out.trim() + more;
 }
 
 function contextTag(r: RoundRecord): Explainer["when"] | undefined {

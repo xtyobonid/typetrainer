@@ -4,14 +4,20 @@ import { benchPoints, CardScheduler, initialCardState, type BenchPoint, type Car
 import { analyze, type Analysis } from "./core/analysis";
 import { DB } from "./core/db";
 import { computeMetrics, type WordSample } from "./core/metrics";
-import { APP_VERSION, localDate, type KeyEvent, type Purpose, type RoundRecord, type RoundSpec } from "./core/types";
+import { APP_VERSION, localDate, type Capture, type KeyEvent, type Projection, type Purpose, type RoundRecord, type RoundSpec } from "./core/types";
 import { buildPassagePrompt, parsePassages, pickPassage, type Passage } from "./gen/ai-text";
 import { ASSESSMENT, Generator, type Corpus } from "./gen/generator";
 import { autoBackup } from "./io/backup";
 import type { ExternalResult } from "./io/monkeytype";
 import { Learner, type DailySnapshot, type UpdateEvents } from "./model/learner";
+import { foldRound, trackWord } from "./model/fold";
+import { outcomeOf, Projector, type Evaluation } from "./model/projection";
 import { Vocab } from "./model/vocab";
-import { DEFAULT_POLICY, makePolicy, validateParams, type Policy } from "./policy/policy";
+import { DEFAULT_POLICY, makePolicy, validateParams, type Policy, type PolicyParams } from "./policy/policy";
+import { DEFAULT_UI, keyGeometry, LEVEL_FACTOR, migrateUi, type UiSettings, type VocabRange } from "./settings";
+import { BASE_DRILL_SHARE, drillReadout, type DrillReadout } from "./gen/drill";
+import { detectLayout, QWERTY, type KeyGeometry } from "./core/keys";
+import type { CustomText } from "./gen/custom";
 
 /** Benchmarks are taken after this many practice rounds each day (warm-up). */
 export const WARMUP_ROUNDS = 2;
@@ -21,32 +27,26 @@ interface AssessState {
   done: Purpose[];
 }
 
-export interface UiSettings {
-  /** one-line description of each round */
-  captions: boolean;
-  /** subtle marks under target sequences in untyped text */
-  highlight: boolean;
-  /** occasional between-round cards */
-  cards: boolean;
-  /** practice rounds between cards */
-  cardEvery: number;
-  /** what space/Enter do before a word is complete */
-  spaceMode: "strict" | "skip";
-  /** how often code rounds appear */
-  codeRounds: "normal" | "less" | "off";
-}
+export type { UiSettings } from "./settings";
+export { DEFAULT_UI } from "./settings";
 
-export const DEFAULT_UI: UiSettings = { captions: true, highlight: true, cards: true, cardEvery: 6, spaceMode: "strict", codeRounds: "normal" };
-
-const CODE_SHARE = { normal: 1, less: 0.4, off: 0 } as const;
+const VOCAB_PARAMS: Record<VocabRange, Partial<PolicyParams>> = {
+  everyday: { vocabLimit: 5000 },
+  standard: {},
+  wide: { naturalAlpha: 0.45, exploreZipfMax: 4.2 },
+};
 
 export interface RoundResult {
   record: RoundRecord;
   card: Card | null;
+  /** projected vs actual, for completed rounds */
+  evaluation: Evaluation | null;
 }
 
 export class App {
   learner = new Learner();
+  /** projected speed per round (passage difficulty + learned correction) */
+  projector = new Projector();
   policy: Policy = DEFAULT_POLICY;
   policies: Policy[] = [DEFAULT_POLICY];
   generator!: Generator;
@@ -77,6 +77,8 @@ export class App {
   roundsToday = 0;
   msToday = 0;
   private saveChain: Promise<void> = Promise.resolve();
+  /** keyboard layout geometry (neighbour-key slips) */
+  keyboard: KeyGeometry = QWERTY;
 
   private constructor(public db: DB) {}
 
@@ -98,21 +100,37 @@ export class App {
     app.policies = [DEFAULT_POLICY, ...stored.sort((a, b) => a.createdAt - b.createdAt)];
     const activeId = await db.get<string>("activePolicy");
     app.policy = app.policies.find((p) => p.id === activeId) ?? DEFAULT_POLICY;
-    app.ui = { ...DEFAULT_UI, ...((await db.get<UiSettings>("ui")) ?? {}) };
+    app.ui = migrateUi(await db.get("ui"));
+    // Layout first: neighbour-key slips in the model depend on it.
+    let layoutChanged = false;
+    if (app.ui.layout === "auto") {
+      const found = await detectLayout();
+      if (found && JSON.stringify(found) !== JSON.stringify(app.ui.detectedLayout ?? null)) {
+        layoutChanged = app.ui.detectedLayout !== undefined;
+        app.ui = { ...app.ui, detectedLayout: found };
+        await db.set("ui", app.ui);
+      }
+    }
+    app.keyboard = keyGeometry(app.ui);
+    app.customTexts = (await db.get<CustomText[]>("customTexts")) ?? [];
+    app.applyContentPrefs();
     app.ai = { ...DEFAULT_AI, ...((await db.get<AiSettings>("aiSettings")) ?? {}) };
     app.coachNote = (await db.get<CoachNote>("coachNote")) ?? null;
     app.aiUsage = (await db.get<App["aiUsage"]>("aiUsage")) ?? { date: "", calls: 0 };
     // Passages are written for the weak spots of the moment; stale ones are dropped.
     app.aiPool = ((await db.get<Passage[]>("aiPool")) ?? []).filter((p) => Date.now() - p.createdAt < 3 * 86_400_000);
     app.generator.aiSource = (kind, focus) => app.takePassage(kind, focus);
-    app.cards = new CardScheduler({ ...initialCardState(), ...((await db.get<CardState>("cardState")) ?? {}) }, app.ui.cardEvery);
+    app.cards = new CardScheduler({ ...initialCardState(), ...((await db.get<CardState>("cardState")) ?? {}) }, app.ui.cardMinutes);
 
     // Learner: snapshot + replay of anything recorded after it (crash-safe).
     onProgress("loading model");
     app.snapshots = (await db.all<DailySnapshot>("snapshots")).sort((a, b) => a.date.localeCompare(b.date));
-    const snap = Learner.fromJSON(await db.get("learner"), app.vocab.signature);
-    if (snap) {
+    const snap = layoutChanged ? null : Learner.fromJSON(await db.get("learner"), app.vocab.signature);
+    // The projector is saved with the learner; if they don't match (older version, crash), rebuild both.
+    const proj = Projector.fromJSON(await db.get("projector"));
+    if (snap && proj && proj.lastRoundId === snap.lastRoundId) {
       app.learner = snap;
+      app.projector = proj;
       const rest = await db.roundsAfter(snap.lastRoundId);
       if (rest.length) await app.replay(rest, true);
     } else {
@@ -130,6 +148,7 @@ export class App {
     const benchRounds = [...(await db.roundsByPurpose("assess-words")), ...(await db.roundsByPurpose("assess-prose"))];
     app.benches = benchPoints(benchRounds.sort((a, b) => a.ts - b.ts));
     for (const r of benchRounds) app.countBenchWords(r);
+    app.applyContentPrefs(); // now that the model (and drill evidence) is loaded
     app.backupIfDue();
     app.maybeRefillPool();
     return app;
@@ -144,29 +163,34 @@ export class App {
     sink.push(s);
   }
 
-  private analyzeRound(r: RoundSpec & { events: KeyEvent[]; ups?: number[] }): Analysis {
+  private analyzeRound(r: RoundSpec & { events: KeyEvent[]; ups?: number[]; codes?: string[]; shifts?: RoundRecord["shifts"] }): Analysis {
     return analyze(r.words, r.events, this.learner.hesitationMs(this.policy.params.hesitationFactor), {
       seps: r.seps,
       mode: r.spaceMode ?? "skip",
       ups: r.ups,
+      codes: r.codes,
+      shifts: r.shifts,
+      keyboard: this.keyboard,
     });
   }
 
   /** Fold one analysed round into the model. Shared by live recording and replay so both agree. */
-  private fold(an: Analysis, purpose: Purpose, ts: number): UpdateEvents {
-    const events = this.learner.update(an, ts, (w) => this.trackWord(w));
-    if (purpose === "practice") {
-      this.learner.expose(an.words.filter((x) => x.typed !== "" && this.vocab.isHeldOut(x.word)).map((x) => x.word));
-    }
-    return events;
+  private fold(an: Analysis, r: Pick<RoundSpec, "purpose" | "kind" | "drill">, ts: number): UpdateEvents {
+    return foldRound(this.learner, this.vocab, an, r, ts);
   }
 
   private async replay(rounds: RoundRecord[], snapshots: boolean): Promise<void> {
     const fresh: DailySnapshot[] = [];
     for (const r of [...rounds].sort((a, b) => (a.id ?? 0) - (b.id ?? 0))) {
       if (snapshots) this.snapshotIfNewDay(r.date, fresh);
-      this.fold(this.analyzeRound(r), r.purpose, r.ts + r.summary.durationMs);
+      // Same order as live recording: project from the model before the round, then fold, then learn.
+      const proj = this.projector.project(r, this.learner, r.ts, this.zipf);
+      const an = this.analyzeRound(r);
+      const out = outcomeOf(an, { spec: r, learner: this.learner, zipf: this.zipf }); // before folding, like the projection
+      this.fold(an, r, r.ts + r.summary.durationMs);
+      this.projector.observe(r, proj, out);
       this.learner.lastRoundId = Math.max(this.learner.lastRoundId, r.id ?? 0);
+      this.projector.lastRoundId = this.learner.lastRoundId;
     }
     if (fresh.length) await this.db.putMany("snapshots", fresh);
   }
@@ -179,6 +203,9 @@ export class App {
     const all = (await this.db.all<RoundRecord>("rounds")).filter((r) => r.ts < until);
     const keep = this.learner;
     const keepSnaps = this.snapshots;
+    const keepProj = this.projector;
+
+    this.projector = new Projector();
     this.learner = new Learner();
     this.learner.vocabSig = this.vocab.signature;
     const prior = await this.externalPrior();
@@ -194,20 +221,29 @@ export class App {
     if (!full) {
       this.learner = keep;
       this.snapshots = keepSnaps;
+      this.projector = keepProj;
       return built;
     }
     await this.db.set("learner", built.toJSON());
+    await this.db.set("projector", this.projector.toJSON());
     return built;
   }
 
-  /**
-   * Word-level stats and spaced review only for plain vocabulary words. Tokens
-   * like "lakes," or "fetch(`/api`)" are still measured at the sequence level,
-   * but must not end up in the review queue of lowercase word rounds.
-   */
+  /** Word frequency (zipf) of a vocabulary word, for the projection's word model. */
+  readonly zipf = (w: string): number | undefined => {
+    // Prose tokens carry case and punctuation ("The,"); their frequency is the plain word's.
+    const r = this.vocab.rank.get(w) ?? this.vocab.rank.get(w.toLowerCase().replace(/[^a-z']/g, ""));
+    return r === undefined ? undefined : this.vocab.zipf[r];
+  };
+
+  /** Plain, non-held-out vocabulary words get word-level stats (see foldRound). */
   trackWord(w: string): boolean {
-    const r = this.vocab.rank.get(w);
-    return r !== undefined && !this.vocab.heldout[r];
+    return trackWord(this.vocab, w);
+  }
+
+  /** Projection for a round that would start now (for showing it before typing). */
+  previewProjection(spec: RoundSpec): Projection {
+    return this.projector.project(spec, this.learner, Date.now(), this.zipf);
   }
 
   private rollDay(): void {
@@ -245,16 +281,50 @@ export class App {
     return this.aiReady && this.ai.practiceText && this.ai.experiment ? aiArm(localDate()) : undefined;
   }
 
-  /** The active policy with the user's content preferences applied (e.g. fewer or no code rounds). */
+  /** The active policy with the user's content preferences applied (round mix, vocabulary, AI arm). */
   private effectivePolicy(): Policy {
-    const share = CODE_SHARE[this.ui.codeRounds] ?? 1;
+    const k = this.ui.kinds;
     const aiOff = this.aiArmToday === "off";
-    if (share === 1 && !aiOff) return this.policy;
+    const vocab = VOCAB_PARAMS[this.ui.vocab] ?? {};
+    if (k.words === "normal" && k.prose === "normal" && k.code === "normal" && !aiOff && !Object.keys(vocab).length) return this.policy;
     const p = this.policy.params;
+    let kindWeights = {
+      words: p.kindWeights.words * LEVEL_FACTOR[k.words],
+      prose: p.kindWeights.prose * LEVEL_FACTOR[k.prose],
+      code: p.kindWeights.code * LEVEL_FACTOR[k.code],
+    };
+    if (kindWeights.words + kindWeights.prose + kindWeights.code <= 0) kindWeights = { ...p.kindWeights };
     return {
       ...this.policy,
-      params: { ...p, kindWeights: { ...p.kindWeights, code: p.kindWeights.code * share }, aiShare: aiOff ? 0 : p.aiShare },
+      params: { ...p, ...vocab, kindWeights, aiShare: aiOff ? 0 : p.aiShare },
     };
+  }
+
+  customTexts: CustomText[] = [];
+
+  /** Current drill evidence and the dose it implies. */
+  drillStatus(): DrillReadout {
+    return drillReadout(this.learner.drills, this.learner);
+  }
+
+  /** Push content settings that live outside the policy into the generator. */
+  applyContentPrefs(): void {
+    this.generator.customSentences = this.customTexts.flatMap((t) => t.sentences);
+    this.generator.customShare = this.ui.customShare;
+    this.generator.codeLangs = [...this.ui.codeLangs];
+    this.updateDrillShare();
+  }
+
+  /** How often drills come up: the measured effect sets it, the setting scales it. */
+  updateDrillShare(): void {
+    const evidence = this.learner ? this.drillStatus().share : BASE_DRILL_SHARE;
+    this.generator.drillShare = evidence * LEVEL_FACTOR[this.ui.kinds.drill ?? "normal"];
+  }
+
+  async saveCustomTexts(texts: CustomText[]): Promise<void> {
+    this.customTexts = texts;
+    this.applyContentPrefs();
+    await this.db.set("customTexts", texts);
   }
 
   nextSpec(): RoundSpec {
@@ -287,7 +357,8 @@ export class App {
   }
 
   /** Persist a finished (or skipped) round, fold it into the model, maybe pick a card. */
-  record(spec: RoundSpec, events: KeyEvent[], aborted: boolean, ups?: number[]): RoundResult | null {
+  record(spec: RoundSpec, cap: Capture, aborted: boolean): RoundResult | null {
+    const { events, ups } = cap;
     this.rollDay();
     // Only counts for the day it was generated for (a benchmark started before midnight
     // must not use up the next day's benchmark).
@@ -302,28 +373,41 @@ export class App {
     const date = localDate();
     const newSnaps: DailySnapshot[] = [];
     this.snapshotIfNewDay(date, newSnaps);
-    const an = this.analyzeRound({ ...spec, events, ups });
+    const extra = {
+      ...(ups.length ? { ups: [...ups] } : {}),
+      ...(cap.codes.some(Boolean) ? { codes: [...cap.codes] } : {}),
+      ...(cap.shifts.length ? { shifts: cap.shifts.map((s) => [...s] as typeof s) } : {}),
+    };
+    const an = this.analyzeRound({ ...spec, events, ...extra });
     // Benchmarks: "novel" = held-out words never met in practice text, "familiar" = met in prose.
     const seen = spec.purpose === "assess-words" ? (w: string) => this.learner.exposed.has(w) : (w: string) => this.learner.words.has(w);
     const metrics = computeMetrics(an, seen);
     const wordSamples =
       spec.purpose === "practice" && spec.kind === "words" ? this.wordSamples(an) : undefined;
+    const startTs = ts - Math.round(an.summary.durationMs);
+    // From the passage, the model before this round and the start time only (replay does the same).
+    const projection = this.projector.project(spec, this.learner, startTs, this.zipf);
     const record: RoundRecord = {
       ...spec,
-      ts: ts - Math.round(an.summary.durationMs),
+      ts: startTs,
       date,
       events,
-      ...(ups ? { ups: [...ups] } : {}),
+      ...extra,
       aborted,
       summary: an.summary,
       metrics,
       ...(wordSamples?.length ? { wordSamples } : {}),
+      projection,
       appVersion: APP_VERSION,
     };
     const before = { ...this.learner.totals };
-    const upd = this.fold(an, spec.purpose, ts);
+    const outcome = outcomeOf(an, { spec, learner: this.learner, zipf: this.zipf });
+    const upd = this.fold(an, spec, ts);
+    this.updateDrillShare(); // the drill dose follows the evidence
+    const evaluation = this.projector.observe(record, projection, outcome);
     // Detached copy now: later rounds must not leak into this round's persisted model.
     const model = this.learner.toJSON() as { lastRoundId: number };
+    const projState = this.projector.toJSON() as { lastRoundId: number };
     this.roundsToday++;
     if (spec.purpose === "practice" && !aborted) this.practiceToday++;
     this.msToday += an.summary.durationMs;
@@ -333,7 +417,7 @@ export class App {
     let card: Card | null = null;
     if (this.ui.cards) {
       try {
-        this.cards.every = this.ui.cardEvery;
+        this.cards.minutes = this.ui.cardMinutes;
         card = this.cards.next({
           learner: this.learner,
           before,
@@ -357,20 +441,31 @@ export class App {
       const id = await this.db.addRound(record);
       record.id = id;
       this.learner.lastRoundId = Math.max(this.learner.lastRoundId, id);
+      this.projector.lastRoundId = this.learner.lastRoundId;
       model.lastRoundId = id;
+      projState.lastRoundId = id;
       await this.db.set("learner", model);
+      await this.db.set("projector", projState);
       await this.db.set("cardState", cardState);
     });
     this.maybeWriteCoachNote();
     this.maybeRefillPool();
     this.backupIfDue();
-    return { record, card };
+    return { record, card, evaluation };
   }
 
   // ------------------------------------------------------------------ AI coach
 
   get aiReady(): boolean {
     return !!(this.ai.apiKey && this.ai.model);
+  }
+
+  /** What is still missing before AI features can run, or null when configured. */
+  get aiMissing(): string | null {
+    if (!this.ai.apiKey && !this.ai.model) return null;
+    if (!this.ai.apiKey) return "an API key";
+    if (!this.ai.model) return "a model id";
+    return null;
   }
 
   /** Daily budget shared by every AI feature. */
@@ -400,11 +495,12 @@ export class App {
    */
   maybeRefillPool(): void {
     const a = this.ai;
-    // Don't ask for code passages when code rounds are switched off.
-    const registers = this.ui.codeRounds === "off" ? a.registers.filter((r) => r !== "code") : a.registers;
+    // Don't ask for passages of a kind whose rounds are switched off.
+    const on = (kind: "prose" | "code") => this.ui.kinds[kind] !== "off";
+    const registers = a.registers.filter((r) => on(r === "code" ? "code" : "prose"));
     if (!this.aiReady || !a.practiceText || !registers.length || this.aiTextBusy) return;
     if (this.aiArmToday === "off") return; // non-AI week of the experiment: no passages needed
-    const usable = this.aiPool.filter((p) => this.ui.codeRounds !== "off" || p.kind !== "code");
+    const usable = this.aiPool.filter((p) => on(p.kind));
     if (usable.length >= 4 || Date.now() - this.lastBatchAt < 15 * 60_000) return;
     if (!this.takeCall()) return;
     this.aiTextBusy = true;
@@ -482,8 +578,16 @@ export class App {
   }
 
   async saveUi(s: UiSettings): Promise<void> {
+    const before = JSON.stringify([this.ui.layout, this.ui.detectedLayout ?? null]);
     this.ui = s;
+    this.applyContentPrefs();
     await this.db.set("ui", s);
+    if (JSON.stringify([s.layout, s.detectedLayout ?? null]) !== before) {
+      // Re-classify neighbour-key slips in the whole history for the new layout.
+      this.keyboard = keyGeometry(s);
+      await this.flush();
+      await this.rebuildModel();
+    }
   }
 
   // ------------------------------------------------------------------ misc

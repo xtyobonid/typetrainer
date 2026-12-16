@@ -397,3 +397,66 @@ Next:
       have produced a fake decline.
     - The switch from A1 changes word selection but not the difficulty distribution, so the
       benchmark trend stays comparable.
+- [x] v0.8: first review against real data (2.2 h, 192 rounds). Model v6 rebuilds automatically.
+  - **Review queue.** It held 1,602 of 3,136 typed words. At ~6% errors per key, one slip queued
+    a third of all words, and word rounds only have room for ~4 review slots, so the queue could
+    never drain. Now a word joins on a *second* slip without a fluent attempt in between, or at
+    once when it is clearly slow (>1.8× typical, or a >5× pause). The queue is capped at 300, keeping
+    the words furthest behind. Due words are served by how far behind × how common they are. On
+    the real log the queue settles at ~320 before the cap.
+  - **Errors where they belong.** 37% of first-try errors were *anticipations* (typing the next
+    character early: ‘st’ → ‘t’, or the space before the last letter). These used to be charged to
+    the dropped letter and its *preceding* context, which made ‘s’ the #1 target even though it is
+    typed faster than average. An anticipation is now charged to the forward pair (‘st’, ‘s␣’).
+    ‘s’ drops out of the top 15; ‘s␣’ appears instead.
+  - **Words inside code** get no word statistics. Their timing includes the jump after a brace or
+    line break; "if", "def" and "return" used to top the slowest-words list. The list also needs
+    3 clean samples and 3+ letters.
+  - **Cards by time, not rounds:** at most one rotation card per N minutes of typing (default 3,
+    at least 2 rounds apart). Each explainer is shown once as a card, then lives under "how it
+    works". The rollover card appears at most daily. On the first full day the old rule showed
+    ~25 cards.
+  - **New diagnostics** [T], all descriptive, none targeted:
+    - kind of slip for every first-try error (too early, early space, overrun, double, neighbour
+      key, Shift);
+    - time lost to mistakes (wrong keys, backspaces, the interval after them);
+    - Shift: physical key codes and Shift presses are recorded (`codes`, `shifts`), giving which
+      Shift is used, same-hand vs opposite-hand Shift, and how early Shift goes down;
+    - rhythm spread (IQR / median of intervals) on every round, charted for benchmarks;
+    - speed by minutes into the session, relative to the first 10 minutes of that session.
+  - **Progress panel split into tabs:** today · progress · stats · settings · data (keys 1–5).
+  - **Settings:** colour themes (7 presets + per-colour overrides, charts follow them); how often
+    each round kind appears; code languages; vocabulary range; your own pasted texts as a share of
+    prose rounds; remappable skip / restart / progress keys (keys that type text are refused).
+    None of these touch benchmarks. Restarting a benchmark counts as skipping it.
+
+Next:
+- [x] Drills (v0.9). Five days of data showed spaced review doesn't fix some words: 887 words
+  queued, 341 recovered, **0 graduated**; `career` was reviewed 20 times and is still typed
+  "carrer" (12 of its errors are at the same letter), `equipped` 7× at `equip[p]`. Those are
+  word-specific habits that ordinary mixed text corrects too slowly.
+  - **What a drill is:** up to two stuck words, each typed ~4–5 times: the part up to the trouble
+    spot, the word, the word between common words sharing the trouble spot. Plus one weak letter
+    pair across ~8 different words. Only ~30 words, so it stays short.
+  - **Why short and mixed rather than "pr pr pr" for a minute:** blocked repetition makes the item
+    faster on the spot, but in motor learning much of that gain doesn't last; varied, spaced
+    practice is retained better [X]. So drills are occasional and mixed.
+  - **Drills never feed the model.** Back-to-back repetition makes a word look faster than it
+    really is. Drills count toward practice time only; their effect is measured later, in ordinary
+    rounds.
+  - **Built-in experiment, and the dose follows it.** A fixed hash leaves 25% of stuck words
+    undrilled. Each word's error rate and speed when first chosen is stored; after it has been
+    typed 3 more times in ordinary rounds, drilled and left-out words are compared (same selection
+    rule, so regression to the mean cancels). With 6+ words per group: if drilling clearly helps
+    (z < −1) drills double (6% → 12% of practice rounds); if it clearly doesn't, they drop to 2.4%;
+    never zero, so the measurement keeps running. A setting (off / less / normal / more) scales it.
+    Model v7 rebuilds automatically.
+- [ ] Check the first live AI passages and coach note against a real API.
+- [ ] After ~7 benchmark days: are the targets still sensible with the forward-pair rule? Is the
+  queue size steady under the cap? Do the slip kinds change as targets are practised?
+- [x] Keyboard layout (v0.8): "auto" asks the browser for the OS layout (Chromium's
+  `navigator.keyboard.getLayoutMap`, falling back to QWERTY), or pick QWERTY, QWERTZ, AZERTY,
+  Dvorak, Colemak or Colemak-DH. It is only used to tell neighbour-key slips apart; hands come from
+  physical key codes. Changing it re-reads the history.
+- [ ] If same-hand Shift turns out common, consider an optional explainer. Don't drill it: there is
+  no evidence that drilling it helps.

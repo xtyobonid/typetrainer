@@ -1,8 +1,10 @@
 import type { DailySnapshot, Learner, Target } from "../model/learner";
 import type { Policy } from "../policy/policy";
+import { ERROR_LABEL } from "../core/keys";
 import { aiExperimentReadout } from "./experiment";
 import {
   graduatedSince,
+  habitSummary,
   itemExperiment,
   show,
   sinceSnapshot,
@@ -84,7 +86,15 @@ export function buildDigest(d: DigestInput) {
       note: "negative = faster; control sequences are never targeted. Small N is inconclusive.",
     };
   }
-  const queue = [...l.words.values()].filter((w) => w.due > 0).length;
+  const queue = l.queueSize;
+  const hs = habitSummary(l.habits);
+  const habits = hs && hs.errors >= 100
+    ? {
+        mistakesShareOfTypingTimePct: r1(hs.lostShare * 100),
+        errorKindsPct: Object.fromEntries(hs.kinds.slice(0, 4).map((k) => [ERROR_LABEL[k.kind], r1(k.share * 100)])),
+        capitalsWithSameHandShiftPct: hs.sameHandShift === null ? "not measured yet" : r1(hs.sameHandShift * 100),
+      }
+    : "not enough data yet";
   return {
     today: d.today,
     totals: { rounds: l.totals.rounds, words: l.totals.words, hours: r1(l.totals.ms / 3_600_000), daysWithData: d.snapshots.length },
@@ -97,6 +107,7 @@ export function buildDigest(d: DigestInput) {
     improvedThisWeek: week ? sinceSnapshot(l, week, d.freq, 5).map((x) => ({ seq: show(x.gram), changePct: r1(x.pct * 100) })) : [],
     noLongerWeak: week ? graduatedSince(l, week, d.freq, p).map((x) => show(x.gram)) : [],
     reviewQueueWords: queue,
+    mistakeHabits: habits,
     targetingExperiment: experiment,
     aiPassageExperiment: aiExperimentReadout(d.benches).verdict,
     policy: { id: d.policy.id, note: d.policy.note },
@@ -111,6 +122,8 @@ Rules:
 - If data is thin, say so briefly and focus on what is being worked on.
 - Plain, warm, second-person language. No hype, no emojis, no exclamation marks.
 - Do not ask the user to change technique or settings; the trainer handles training.
+- Weak spots are practised mixed into ordinary words and sentences, never drilled in isolation: don't say "drill".
+- Don't promise that something will improve; say what is being practised and what the data shows so far.
 Respond with JSON only: {"headline": string (<=70 chars), "body": string (<=260 chars: what they're working on and recent progress), "plan": string (<=180 chars: what comes next), "tip": string (<=150 chars: one useful observation or piece of knowledge)}`;
 
 export function parseNote(text: string): Omit<CoachNote, "date" | "createdAt" | "model"> {
@@ -159,6 +172,25 @@ export async function callLlm(s: AiSettings, system: string, user: string, fetch
   if (!r.ok) throw new Error(`${s.baseUrl} ${r.status}: ${(await r.text()).slice(0, 200)}`);
   const j = await r.json();
   return j.choices?.[0]?.message?.content ?? "";
+}
+
+/** Model ids offered by the endpoint (OpenAI-compatible `/models`, or Anthropic's). */
+export async function listModels(s: AiSettings, fetchFn: typeof fetch = fetch): Promise<string[]> {
+  const r =
+    s.provider === "anthropic"
+      ? await fetchFn("https://api.anthropic.com/v1/models?limit=100", {
+          headers: { "x-api-key": s.apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+        })
+      : await fetchFn(s.baseUrl.replace(/\/+$/, "") + "/models", { headers: s.apiKey ? { authorization: `Bearer ${s.apiKey}` } : {} });
+  if (!r.ok) throw new Error(`model list ${r.status}: ${(await r.text()).slice(0, 160)}`);
+  const j = (await r.json()) as { data?: { id?: string }[] };
+  return (j.data ?? []).map((m) => m.id ?? "").filter(Boolean).sort();
+}
+
+/** One tiny request to check key, model and endpoint. Does not count toward the daily cap. */
+export async function testConnection(s: AiSettings, fetchFn: typeof fetch = fetch): Promise<string> {
+  const text = await callLlm(s, "Reply with the single word: ok", "ping", fetchFn, 16);
+  return text.trim().slice(0, 40) || "(empty reply)";
 }
 
 export async function writeCoachNote(s: AiSettings, digest: unknown, today: string, fetchFn: typeof fetch = fetch): Promise<CoachNote> {
