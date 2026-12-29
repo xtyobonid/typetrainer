@@ -1,3 +1,4 @@
+import { isBlocked } from "../gen/blocklist";
 import { hashString, WeightedSampler } from "../gen/rng";
 
 /** The most common words are never held out: everyone types them daily anyway. */
@@ -19,7 +20,8 @@ export class Vocab {
   private samplers = new Map<string, WeightedSampler>();
   private containing = new Map<string, number[]>();
 
-  constructor(data: [string, number][]) {
+  constructor(raw: [string, number][]) {
+    const data = raw.filter((d) => !isBlocked(d[0]));
     this.words = data.map((d) => d[0]);
     this.zipf = Float32Array.from(data.map((d) => d[1]));
     this.heldout = new Uint8Array(this.words.length);

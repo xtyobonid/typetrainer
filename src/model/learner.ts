@@ -4,7 +4,7 @@ import { expectedLog, fitGeometry, type GeometryModel } from "./geometry";
 import type { DrillItem } from "../core/types";
 
 /** Bump when the derivation changes; the model is then rebuilt from the raw log. */
-export const MODEL_VERSION = 7;
+export const MODEL_VERSION = 8;
 
 /** Most words kept in the review queue; the least valuable are dropped beyond this. */
 export const MAX_REVIEW_QUEUE = 300;
@@ -135,6 +135,10 @@ export interface TargetParams {
 
 const MIN_REVIEW_IVL = 10 * 60_000;
 const MAX_REVIEW_IVL = 30 * 86_400_000;
+/** fluent spaced reviews (in total, at least 10 min, 30 min, 1.5 h apart) before a word can leave the queue */
+export const GRADUATE_REPS = 3;
+/** a review is fluent if it is at most this much slower than the word's sequences predict */
+const FLUENT_SLACK = 1.2;
 
 function ewma(old: number, x: number, count: number, floor: number): number {
   const alpha = Math.max(1 / count, floor);
@@ -337,7 +341,11 @@ export class Learner {
       w.last = ts;
       // Spaced review: a word typed slowly or wrongly is re-queued soon; each
       // fluent repetition multiplies the interval until it graduates.
-      const fluent = r.clean && r.msPerKey !== null && r.msPerKey < typical * 1.3 && r.maxIki < typical * 3;
+      // Fluent = clean and about as fast as the word's own letter sequences predict.
+      // (Measuring against the average keystroke meant long or awkward words could never
+      // count as fluent: on real data only 25% of reviews passed and none ever graduated.)
+      const expected = this.expectedWordMs(r.word);
+      const fluent = r.clean && r.msPerKey !== null && r.msPerKey < Math.max(typical, expected) * FLUENT_SLACK && r.maxIki < typical * 4;
       // One slip on a word is mostly noise (at ~6% errors per key, a third of all
       // words would qualify). A word is queued when it is clearly slow, or when it
       // goes wrong a second time without a fluent attempt in between.
@@ -349,9 +357,10 @@ export class Learner {
           events.queued.push(r.word);
         }
         w.s = 0;
-        w.ivl = MIN_REVIEW_IVL;
+        // A lapse steps the schedule back instead of restarting it.
+        w.ivl = w.due === 0 ? MIN_REVIEW_IVL : Math.max(MIN_REVIEW_IVL, w.ivl / 3);
         w.due = ts + w.ivl;
-        w.r = 0;
+        // (w.r counts spaced fluent reviews in total; a lapse does not erase them)
       } else if (w.due === 0) {
         w.s = 0;
       } else if (ts >= w.due) {
@@ -360,12 +369,34 @@ export class Learner {
         if (w.r === 0) events.recovered.push(r.word);
         w.r++;
         w.ivl *= 3;
-        w.due = w.ivl > MAX_REVIEW_IVL ? 0 : ts + w.ivl;
+        // Leaves the queue once it has gone well a few times, spaced out, and is no longer behind:
+        // its recent error rate is low and its speed is close to what its sequences predict.
+        const caughtUp = w.e < 0.3 && w.n > 0 && Math.exp(w.m) < expected * 1.15;
+        w.due = (w.r >= GRADUATE_REPS && caughtUp) || w.ivl > MAX_REVIEW_IVL ? 0 : ts + w.ivl;
         if (w.due === 0) events.graduated.push(r.word);
       }
     }
     if (events.queued.length) this.capQueue();
     return events;
+  }
+
+  /**
+   * Expected ms per key for a word from its letter sequences (space before it to space after),
+   * each shrunk toward the coarser level: trigram -> pair -> letter -> overall.
+   */
+  expectedWordMs(word: string, k = 6): number {
+    const g = this.global.m;
+    const sh = (s: Stat | undefined, prior: number) => (!s || s.n === 0 ? prior : (s.n * s.m + k * prior) / (s.n + k));
+    const keys = word + " ";
+    let p2 = " ";
+    let p = " ";
+    let sum = 0;
+    for (const c of keys) {
+      sum += Math.exp(sh(this.trigrams.get(p2 + p + c), sh(this.bigrams.get(p + c), sh(this.chars.get(c), g))));
+      p2 = p;
+      p = c;
+    }
+    return sum / keys.length;
   }
 
   /** Words currently scheduled for review. */

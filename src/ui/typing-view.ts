@@ -3,6 +3,9 @@ import { Engine } from "../core/engine";
 import { BACKSPACE, CTRL_BACKSPACE, type Capture, type KeyEvent, type RoundSpec } from "../core/types";
 import { matchKey, type KeyBinds } from "./keybinds";
 
+/** keys swallowed after a round ends (see lockUntil) */
+export const END_LOCK_MS = 400;
+
 export interface TypingCallbacks {
   onStart(): void;
   onComplete(spec: RoundSpec, cap: Capture): void;
@@ -34,6 +37,12 @@ export class TypingView {
   private lineH = 0;
   private idleTimer = 0;
   private active = true;
+  /**
+   * Typing keys are ignored until this time after a round ends, so a key already on its
+   * way (an extra letter, a space) doesn't start the next round with a typo. On real
+   * data no deliberate first key came sooner than ~680 ms after the previous round.
+   */
+  private lockUntil = 0;
   private masks: boolean[][] = [];
 
   constructor(
@@ -204,6 +213,7 @@ export class TypingView {
     if (k === null) return;
     e.preventDefault();
     if (e.repeat && k !== BACKSPACE && k !== CTRL_BACKSPACE) return;
+    if (e.timeStamp < this.lockUntil) return;
 
     const before = this.engine.index;
     const changed = this.engine.apply(k);
@@ -238,6 +248,7 @@ export class TypingView {
     this.idleTimer = window.setTimeout(() => this.setBlink(true), 600);
 
     if (this.engine.done) {
+      this.lockUntil = e.timeStamp + END_LOCK_MS;
       this.cb.onComplete(this.spec, this.capture());
     }
   }

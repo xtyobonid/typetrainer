@@ -79,7 +79,7 @@ export function fatigueCurve(rounds: RoundRecord[]) {
     sessions: used,
     buckets: buckets
       .filter((b) => b.ratios.length)
-      .map((b) => ({ label: b.hi === Infinity ? `${b.lo}+ min` : `${b.lo}–${b.hi} min`, sessions: b.ratios.length, rounds: b.rounds, rel: mean(b.ratios)! - 1 })),
+      .map((b) => ({ lo: b.lo, label: b.hi === Infinity ? `${b.lo}+ min` : `${b.lo}–${b.hi} min`, sessions: b.ratios.length, rounds: b.rounds, rel: mean(b.ratios)! - 1 })),
   };
 }
 

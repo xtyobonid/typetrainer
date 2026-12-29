@@ -26,6 +26,9 @@ export const ASSESSMENT = {
 } as const;
 
 const LOWER = /^[a-z ]+$/;
+/** share of word rounds that capitalise words when capitals are among the top weak spots */
+export const CAPS_ROUND_SHARE = 0.35;
+const CAPS_PER_LETTER = 4;
 
 export class Generator {
   private recentSentences: number[] = [];
@@ -220,12 +223,37 @@ export class Generator {
     for (let tries = 0; out.length < n && tries < n * 50; tries++) add(v.words[natural.sample(rng)], "natural");
 
     shuffle(out, rng);
+    // Capitals only ever appeared in prose, so a weak capital (often the slowest keys of
+    // all) got a handful of practice per round. When capitals are among the top weak
+    // spots, some word rounds capitalise words starting with those letters.
+    const capTargets = [...new Set(allTargets.slice(0, p.topTargets).filter((t) => /^ ?[A-Z]$/.test(t.gram)).map((t) => t.gram.trim()))].slice(0, 3);
+    const marks = targets.map((t) => t.gram);
+    if (capTargets.length && rng() < CAPS_ROUND_SHARE) {
+      for (const C of capTargets) {
+        const c = C.toLowerCase();
+        let made = 0;
+        for (const o of out) if (made < CAPS_PER_LETTER && o.s !== "review" && o.w[0] === c) (o.w = C + o.w.slice(1)), made++;
+        // Not enough words with that letter: swap in common ones.
+        for (let i = 0, tries = 0; made < CAPS_PER_LETTER && tries < 200; tries++) {
+          const j = Math.floor(rng() * Math.min(3000, v.words.length));
+          const w = v.words[j];
+          if (!w || w[0] !== c || used.has(w) || v.isHeldOut(w) || !/^[a-z]+$/.test(w)) continue;
+          used.add(w);
+          while (i < out.length && out[i].s !== "natural") i++;
+          if (i >= out.length) break;
+          out[i] = { w: C + w.slice(1), s: "targeted" };
+          made++;
+          i++;
+        }
+        marks.push(C);
+      }
+    }
     return {
       kind: "words",
       purpose: "practice",
       words: out.map((o) => o.w),
       sources: out.map((o) => o.s),
-      targets: targets.map((t) => t.gram),
+      targets: marks,
       policyId: policy.id,
     };
   }

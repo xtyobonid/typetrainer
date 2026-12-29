@@ -1,5 +1,6 @@
 import { buildDigest, callLlm, DEFAULT_AI, MAX_CALLS_PER_DAY, writeCoachNote, type AiSettings, type CoachNote } from "./coach/ai";
 import { aiArm } from "./coach/experiment";
+import { fatigueCurve, SESSION_GAP_MS } from "./coach/report";
 import { benchPoints, CardScheduler, initialCardState, type BenchPoint, type Card, type CardState } from "./coach/insights";
 import { analyze, type Analysis } from "./core/analysis";
 import { DB } from "./core/db";
@@ -18,6 +19,7 @@ import { DEFAULT_UI, keyGeometry, LEVEL_FACTOR, migrateUi, type UiSettings, type
 import { BASE_DRILL_SHARE, drillReadout, type DrillReadout } from "./gen/drill";
 import { detectLayout, QWERTY, type KeyGeometry } from "./core/keys";
 import type { CustomText } from "./gen/custom";
+import { cleanSentence } from "./gen/blocklist";
 
 /** Benchmarks are taken after this many practice rounds each day (warm-up). */
 export const WARMUP_ROUNDS = 2;
@@ -93,8 +95,8 @@ export class App {
         .catch(() => ({ train: [], heldout: [] })),
     ]);
     app.vocab = new Vocab(words);
-    app.corpus = corpus;
-    app.generator = new Generator(app.vocab, corpus, () => app.learner);
+    app.corpus = { train: corpus.train.filter(cleanSentence), heldout: corpus.heldout.filter(cleanSentence) };
+    app.generator = new Generator(app.vocab, app.corpus, () => app.learner);
 
     const stored = (await db.all<Policy>("policies")).map((p) => ({ ...p, params: validateParams(p.params).params }));
     app.policies = [DEFAULT_POLICY, ...stored.sort((a, b) => a.createdAt - b.createdAt)];
@@ -303,6 +305,38 @@ export class App {
 
   customTexts: CustomText[] = [];
 
+  /** active typing in the current session (a break over 15 min starts a new one) */
+  private session = { lastEnd: 0, activeMs: 0, breakShown: false };
+  /** minutes into a session after which this typist's own data shows them slowing down */
+  private fatigueAt: number | null | undefined = undefined;
+
+  /**
+   * Suggest a break once per session, but only when this typist's history shows a real
+   * slowdown that late into a session (it is their curve, not a fixed rule).
+   */
+  private sessionTick(r: RoundRecord): Card | null {
+    const s = this.session;
+    if (r.ts - s.lastEnd > SESSION_GAP_MS) Object.assign(s, { activeMs: 0, breakShown: false });
+    s.lastEnd = r.ts + r.summary.durationMs;
+    s.activeMs += r.summary.durationMs;
+    const min = s.activeMs / 60000;
+    if (this.fatigueAt === undefined && min >= 30) {
+      this.fatigueAt = null; // computing
+      void this.db.all<RoundRecord>("rounds").then((all) => {
+        const f = fatigueCurve(all).buckets.find((b) => b.lo >= 20 && b.sessions >= 2 && b.rel <= -0.03);
+        this.fatigueAt = f ? f.lo : Infinity;
+      });
+    }
+    if (s.breakShown || typeof this.fatigueAt !== "number" || min < this.fatigueAt) return null;
+    s.breakShown = true;
+    return {
+      kind: "progress",
+      title: `${Math.round(min)} minutes in: a good time for a break`,
+      body: `Your own history shows you typing more slowly after about ${this.fatigueAt} minutes in a session. A few minutes away, or stopping for today, costs nothing: practice spread out sticks at least as well.`,
+      tag: "[E]",
+    };
+  }
+
   /** Current drill evidence and the dose it implies. */
   drillStatus(): DrillReadout {
     return drillReadout(this.learner.drills, this.learner);
@@ -435,6 +469,8 @@ export class App {
         console.error("card failed", e); // feedback must never break training
       }
     }
+    const breakCard = this.sessionTick(record);
+    if (breakCard && this.ui.cards) card = breakCard;
     const cardState = { ...this.cards.state };
 
     this.enqueue(async () => {
