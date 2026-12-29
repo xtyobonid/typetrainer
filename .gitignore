@@ -4,3 +4,4 @@ scripts/.cache
 scripts/*.log
 backups
 release
+.wrangler

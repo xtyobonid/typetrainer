@@ -5,6 +5,7 @@ import { aiExperimentReadout } from "../coach/experiment";
 import { ERROR_LABEL } from "../core/keys";
 import { localDate, type RoundRecord } from "../core/types";
 import { autoBackup, buildDump, readBackupFile, type BackupInfo } from "../io/backup";
+import { CLOUD } from "../io/cloud";
 import { parseMonkeytypeCsv, type ExternalResult } from "../io/monkeytype";
 import { MAX_REVIEW_QUEUE } from "../model/learner";
 import { accuracy, CALIBRATION_ROUNDS, type Accuracy, type Evaluation } from "../model/projection";
@@ -450,12 +451,16 @@ function dataTab({ app, lastBackup, say, rerender }: Ctx): HTMLElement[] {
       say(`coach report copied (${(text.length / 1000).toFixed(0)}k chars). Paste into any LLM; paste its JSON back into the training policy below.`);
     }),
     run("export all data", async () => download(`typing-trainer-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await buildDump(app.db)))),
-    run("back up now", async () => {
-      const info = await autoBackup(app.db, true).catch((e) => {
-        throw new Error(`automatic backup unavailable (${(e as Error).message}); use export instead`);
-      });
-      if (info) say(`backed up ${(info.bytes / 1024).toFixed(0)} KB → ${info.file}`);
-    }),
+    ...(CLOUD
+      ? []
+      : [
+          run("back up now", async () => {
+            const info = await autoBackup(app.db, true).catch((e) => {
+              throw new Error(`automatic backup unavailable (${(e as Error).message}); use export instead`);
+            });
+            if (info) say(`backed up ${(info.bytes / 1024).toFixed(0)} KB → ${info.file}`);
+          }),
+        ]),
     run("restore backup", async () => {
       const text = await pickFile(".json,.gz");
       if (!text) return;
@@ -464,6 +469,8 @@ function dataTab({ app, lastBackup, say, rerender }: Ctx): HTMLElement[] {
       if (!confirm(`Replace ALL current data with this backup (${dump.rounds.length} rounds)?`)) return;
       await app.flush(); // no pending write may land after the restore
       await app.db.restore(dump);
+      // Online, the restored history gets a fresh sync code so all of it is uploaded.
+      if (CLOUD) await app.db.set("cloud", { enabled: app.cloud.state.enabled, noticed: true });
       location.reload();
     }),
     run("import monkeytype csv", async () => {
@@ -509,9 +516,10 @@ function dataTab({ app, lastBackup, say, rerender }: Ctx): HTMLElement[] {
   );
 
   return [
+    ...(CLOUD ? [cloudSection(app, say, rerender)] : []),
     section(
       "backups and data",
-      h("p", { class: "sub" }, lastBackup ? `Automatic daily backup: last ${lastBackup.date} (${(lastBackup.bytes / 1024).toFixed(0)} KB) → ${lastBackup.file}. Keeps 7 daily + 12 monthly.` : "Automatic daily backup: none yet (runs when the app starts; needs the local server from npm start / npm run dev)."),
+      CLOUD ? h("p", { class: "sub" }, "Export gives you a file with everything, e.g. to keep your own copy or to move to the desktop version.") : h("p", { class: "sub" }, lastBackup ? `Automatic daily backup: last ${lastBackup.date} (${(lastBackup.bytes / 1024).toFixed(0)} KB) → ${lastBackup.file}. Keeps 7 daily + 12 monthly.` : "Automatic daily backup: none yet (runs when the app starts; needs the local server from npm start / npm run dev)."),
       dataBtns,
     ),
     section(
@@ -536,4 +544,82 @@ function movement(L: Learner): HTMLElement[] {
     h("table", {}, h("tr", {}, h("th", {}, "movement"), h("th", {}, "costs you"), h("th", {}, "")), ...rows.map(([name, x, excused]) => h("tr", {}, h("td", {}, name), h("td", {}, `${x >= 1 ? "+" : ""}${Math.round((x - 1) * 100)}%`), h("td", { class: "sub" }, excused ? "slower for everyone: allowed for" : "a skill: pairs slow because of it are flagged")))),
     h("p", { class: "sub" }, `Base: ${Math.round(Math.exp(m.beta[0]))} ms for an easy alternating-hand pair. Updates as you practise.`),
   ];
+}
+/** Online saving (hosted version): status, sync code, restore on another device, delete. */
+function cloudSection(app: App, say: (t: string) => void, rerender: () => void): HTMLElement {
+  const c = app.cloud;
+  const st = c.state;
+  const run = (label: string, fn: () => Promise<void>, cls = "") => button(label, () => fn().catch((e) => say(String((e as Error).message ?? e))), cls);
+  const when = st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleString() : "not yet";
+  const status = !st.enabled
+    ? "Online saving is off. Your progress is only in this browser, which can lose it (clearing site data, private windows)."
+    : `Saved online: ${st.stored} rounds · last saved ${when}${st.error ? ` · last attempt failed: ${st.error}` : ""}.`;
+  const codeBox = h("input", { readonly: "", value: st.id ? c.code : "", class: "mono", placeholder: "created with the first save" }) as HTMLInputElement;
+  codeBox.type = "password";
+  const restoreBox = h("input", { placeholder: "paste a sync code", spellcheck: "false", autocomplete: "off", class: "mono" }) as HTMLInputElement;
+  return section(
+    "saved online",
+    h("p", { class: "sub" }, status),
+    h(
+      "p",
+      { class: "sub" },
+      "There is no account. This browser has a sync code; anyone with it can load your progress, so keep it private. What is stored: your practice and benchmark rounds (the words and your keystroke timings) and your settings. " +
+        "Not stored: your AI key and rounds typed from your own pasted texts. The stored data may be used, without any identity attached, to improve the trainer.",
+    ),
+    h(
+      "div",
+      { class: "row" },
+      run(st.enabled ? "turn online saving off" : "turn online saving on", async () => {
+        await c.setEnabled(!st.enabled);
+        rerender();
+      }),
+      run("save now", async () => {
+        say("saving…");
+        await c.sync();
+        say(c.state.error ? `failed: ${c.state.error}` : `saved (${c.state.stored} rounds online)`);
+        rerender();
+      }),
+    ),
+    h("h3", {}, "use on another device"),
+    h(
+      "div",
+      { class: "row" },
+      codeBox,
+      run("show", async () => {
+        codeBox.type = codeBox.type === "password" ? "text" : "password";
+      }),
+      run("copy sync code", async () => {
+        if (!c.code) throw new Error("no sync code yet: type a round first");
+        await navigator.clipboard.writeText(c.code);
+        say("sync code copied. On the other device: progress → data → paste it under 'load progress'.");
+      }),
+    ),
+    h(
+      "div",
+      { class: "row" },
+      restoreBox,
+      run("load progress", async () => {
+        if (!confirm("Replace everything in this browser with the progress saved under that code?")) return;
+        await app.flush();
+        const n = await c.restore(restoreBox.value, say);
+        say(`loaded ${n} rounds, restarting…`);
+        location.reload();
+      }),
+    ),
+    h("p", { class: "sub" }, "Use one device at a time: load your progress on the new device before typing there."),
+    h(
+      "div",
+      { class: "row" },
+      run(
+        "delete my online data",
+        async () => {
+          if (!confirm("Delete everything stored online for this browser? Your progress stays in this browser, and online saving is switched off.")) return;
+          await c.deleteOnline();
+          say("online data deleted");
+          rerender();
+        },
+        "small",
+      ),
+    ),
+  );
 }

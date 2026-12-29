@@ -8,6 +8,7 @@ import { CALIBRATION_ROUNDS, type Evaluation } from "./model/projection";
 import { showKey } from "./ui/keybinds";
 import { renderStats } from "./ui/stats-view";
 import { applyCachedTheme, applyTheme } from "./ui/theme";
+import { CLOUD } from "./io/cloud";
 import { TypingView } from "./ui/typing-view";
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -100,6 +101,23 @@ function footer(app: App): void {
   $("stats-link").title = `progress (${showKey(k.stats)})`;
 }
 
+/** First visit to the website: say plainly what is saved online, once. */
+function showNotice(app: App): void {
+  const el = document.createElement("div");
+  el.id = "notice";
+  const ok = document.createElement("button");
+  ok.textContent = "ok";
+  ok.onclick = () => {
+    el.remove();
+    void app.cloud.dismissNotice();
+  };
+  el.append(
+    "Just start typing. Your progress is saved to this site so it isn't lost when the browser clears its data. No account: the words you type and your keystroke timings, used anonymously to improve the trainer. Turn it off or delete it any time under progress → data. ",
+    ok,
+  );
+  document.body.append(el);
+}
+
 async function main(): Promise<void> {
   const loading = $("loading");
   let app: App;
@@ -112,6 +130,7 @@ async function main(): Promise<void> {
   loading.remove();
   applyTheme(app.ui.theme);
   footer(app);
+  if (CLOUD && !app.cloud.state.noticed) showNotice(app);
   if (import.meta.env.DEV) (window as unknown as { __app: App }).__app = app; // debugging aid
   app.onPersistError = (m) => {
     const el = $("status");
@@ -179,6 +198,7 @@ async function main(): Promise<void> {
       void renderStats(statsEl, app);
     } else {
       footer(app);
+  if (CLOUD && !app.cloud.state.noticed) showNotice(app);
       if (!view.inProgress) next(); // policy or display settings may have changed
     }
   }

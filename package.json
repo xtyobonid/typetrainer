@@ -11,6 +11,9 @@
     "backtest": "vite-node scripts/backtest.ts",
     "fatigue": "vite-node scripts/fatigue.ts",
     "exe": "node scripts/build-exe.mjs",
+    "build:web": "tsc --noEmit && vite build --mode web",
+    "dev:web": "vite build --mode web && wrangler d1 migrations apply typetrainer --local && wrangler dev",
+    "deploy": "vite build --mode web && wrangler d1 migrations apply typetrainer --remote && wrangler deploy",
     "data": "python scripts/build_data.py"
   },
   "dependencies": {
@@ -20,6 +23,7 @@
     "@types/node": "^22.20.8",
     "typescript": "^5.6.0",
     "vite": "^6.0.0",
-    "vitest": "^3.0.0"
+    "vitest": "^3.0.0",
+    "wrangler": "^4.177.0"
   }
 }

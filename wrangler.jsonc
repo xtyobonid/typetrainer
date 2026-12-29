@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Hosted version: static app + sync API (server/worker.ts) on Cloudflare's free tier.
+  // Deploy with: npm run deploy
+  "name": "typetrainer",
+  "main": "server/worker.ts",
+  "compatibility_date": "2025-06-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "typetrainer",
+      "database_id": "f90f3a3d-2cc4-4ecb-80dc-a3d7113b00b8",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": { "enabled": true }
+}

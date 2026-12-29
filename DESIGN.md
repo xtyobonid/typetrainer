@@ -478,6 +478,25 @@ Next:
     (6.0% → 6.0% net error, raw 4.2% → 4.1%), because nearly every pair met has samples of its
     own. Kept since it can't hurt and may help the first sessions of a new typist
     (`npm run backtest -- <backup> --movement`).
+- [x] v0.11 (19 days, 1,248 rounds, 13.7 h of data):
+  - **Typo carried into the next round:** keys within 400 ms of finishing a round are ignored.
+    17 rounds in the log started with a wrong key 0–263 ms after the previous one ended; no
+    deliberate first key came sooner than ~680 ms.
+  - **Review queue never emptied** (2,078 queued, 0 graduated). Only 36% of due reviews passed
+    (46% had a slip, 18% were slow), and one lapse reset the schedule. Now: fluent = clean and
+    within 20% of what the word's own letter sequences predict; a lapse steps the interval back;
+    a word leaves after 3 spaced fluent reviews once its recent error rate is < 30% and its
+    speed has caught up. Replay: 17 graduate. These words are genuinely hard; the 300 cap is
+    still the main exit.
+  - **Drill experiment** (22 drilled vs 13 left-out words): errors −32 vs −36 pts, speed −5% vs
+    −10%. No benefit, so the adaptive dose already cut drills to the minimum. Kept running.
+  - **Capitals** are now 8 of the top 14 weak spots (1.5–2.0× expected) but only appeared in prose.
+    When they are in the top targets, 35% of word rounds capitalise ~4 words per weak capital.
+  - **Fatigue:** −1.9% at 40–60 min, −6.9% past 60 min. A break card appears once per session,
+    only past the point where the typist's own curve drops by 3%+ (learnt per user).
+  - Slurs, strong profanity and explicit words removed from vocabulary and corpus (public site).
+  - **Website** on Cloudflare's free tier: Worker + static assets + D1, anonymous sync codes,
+    opt-out online saving, delete-my-data. Custom-text rounds and the AI key stay local.
 - [ ] Check the first live AI passages and coach note against a real API.
 - [ ] After ~7 benchmark days: are the targets still sensible with the forward-pair rule? Is the
   queue size steady under the cap? Do the slip kinds change as targets are practised?

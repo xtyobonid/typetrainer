@@ -23,6 +23,25 @@ permanent (e.g. Documents), not in Downloads. The first time, Windows SmartScree
 "Windows protected your PC" because the file is unsigned: **More info → Run anyway**.
 It uses the same address as `npm start`, so on your own machine both see the same data.
 
+## The website
+Live at **https://typetrainer.oddment.workers.dev**: nothing to install, works in any modern
+browser. It's the same app; progress is also saved to the site's database so it survives
+clearing the browser, and a **sync code** (progress → data → saved online) loads it on another
+device. No accounts or e-mail. Rounds typed from your own pasted texts and your AI key never
+leave the browser. Online saving can be switched off or deleted from the same screen.
+
+Hosting is Cloudflare's free tier: a Worker serves the built app and a small API
+(`server/worker.ts`), with D1 (SQLite) for storage (`migrations/`). One row per round
+(~3 KB gzipped); per-user and per-IP caps keep it inside the free limits.
+
+```
+npm run dev:web    # hosted build + API + local database at http://127.0.0.1:8787
+npm run deploy     # build, apply database migrations, publish
+node scripts/api-test.mjs https://typetrainer.oddment.workers.dev   # API checks
+```
+To move existing history from the desktop version: there, **progress → data → export all data**;
+on the website, **restore backup** with that file. It is then uploaded under a new sync code.
+
 ## Keys
 | key | action |
 |---|---|

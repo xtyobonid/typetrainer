@@ -7,7 +7,8 @@ const DB_VERSION = 2;
 export type Store = "rounds" | "kv" | "policies" | "external" | "snapshots";
 
 /** kv keys that must never leave the machine via export. */
-export const PRIVATE_KEYS = new Set(["aiSettings"]);
+/** never exported or uploaded, and kept when a backup is restored */
+export const PRIVATE_KEYS = new Set(["aiSettings", "cloud"]);
 
 /** kv keys holding models derived from the raw log: rebuilt, never exported or restored. */
 export const DERIVED_KEYS = new Set(["learner", "projector"]);

@@ -9,6 +9,7 @@ import { APP_VERSION, localDate, type Capture, type KeyEvent, type Projection, t
 import { buildPassagePrompt, parsePassages, pickPassage, type Passage } from "./gen/ai-text";
 import { ASSESSMENT, Generator, type Corpus } from "./gen/generator";
 import { autoBackup } from "./io/backup";
+import { Cloud, CLOUD } from "./io/cloud";
 import type { ExternalResult } from "./io/monkeytype";
 import { Learner, type DailySnapshot, type UpdateEvents } from "./model/learner";
 import { foldRound, trackWord } from "./model/fold";
@@ -82,7 +83,12 @@ export class App {
   /** keyboard layout geometry (neighbour-key slips) */
   keyboard: KeyGeometry = QWERTY;
 
-  private constructor(public db: DB) {}
+  /** online sync (hosted version only; inert elsewhere) */
+  cloud: Cloud;
+
+  private constructor(public db: DB) {
+    this.cloud = new Cloud(db);
+  }
 
   static async init(onProgress: (msg: string) => void): Promise<App> {
     const db = await DB.open();
@@ -152,6 +158,8 @@ export class App {
     app.benches = benchPoints(benchRounds.sort((a, b) => a.ts - b.ts));
     for (const r of benchRounds) app.countBenchWords(r);
     app.applyContentPrefs(); // now that the model (and drill evidence) is loaded
+    await app.cloud.load();
+    app.cloud.schedule(3000); // anything typed while offline
     app.backupIfDue();
     app.maybeRefillPool();
     return app;
@@ -262,6 +270,7 @@ export class App {
 
   /** Daily backup to <project>/backups via the local server, off the typing path. */
   backupIfDue(delayMs = 1500): void {
+    if (CLOUD) return; // the hosted version saves online instead (io/cloud.ts)
     if (this.backupBusy || this.backupDate === localDate()) return;
     this.backupBusy = true;
     setTimeout(() => {
@@ -476,6 +485,7 @@ export class App {
     this.enqueue(async () => {
       if (newSnaps.length) await this.db.putMany("snapshots", newSnaps);
       const id = await this.db.addRound(record);
+      this.cloud.schedule();
       record.id = id;
       this.learner.lastRoundId = Math.max(this.learner.lastRoundId, id);
       this.projector.lastRoundId = this.learner.lastRoundId;

@@ -255,3 +255,6 @@ select {
   font-family: var(--font);
   font-size: 0.8rem;
 }
+
+#notice { position: fixed; left: 50%; bottom: 3.5rem; transform: translateX(-50%); max-width: 46rem; background: var(--sub-alt); color: var(--text); font-size: 0.8rem; line-height: 1.5; padding: 0.7rem 1rem; border-radius: 0.5rem; z-index: 5; }
+#notice button { margin-left: 0.5rem; padding: 0.2rem 0.8rem; }
